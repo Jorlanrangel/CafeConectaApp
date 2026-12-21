@@ -1,18 +1,51 @@
+import 'coffee_photo.dart';
+import '../auth/login_screen.dart';
+import '../gastos/gastos_finca_screen.dart';
+import '../liquidacion/deudas_trabajador_screen.dart';
+import '../liquidacion/historial_liquidaciones_screen.dart';
+import '../liquidacion/liquidacion.dart' show Liquidacion;
+import '../liquidacion/liquidaciones_service.dart';
+import '../liquidacion/liquidacion_widgets.dart'
+    show MarcoLiquidacion, verdeLiquidacion;
 import 'package:cafeconecta_aplication/features/liquidacion/liquidacion_screen.dart';
 import 'package:cafeconecta_aplication/features/ventas/ventas_screen.dart';
 import 'package:cafeconecta_aplication/fincas/finca_model.dart';
 import 'package:cafeconecta_aplication/fincas/finca_service.dart';
 import 'package:cafeconecta_aplication/fincas/fincas_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'dart:async';
+import 'dart:typed_data';
+import 'dart:ui' show PointerDeviceKind;
+import '../../core/formatos_colombia.dart';
 import '../../core/theme/app_theme.dart';
-import 'home_widgets.dart';
+import 'summary_card_photos.dart';
+import 'contador_recoleccion.dart';
+import 'navegacion_inicio.dart';
+import '../sincronizacion/operaciones_finca.dart';
+import '../recoleccion/cosecha_model.dart';
+import '../recoleccion/cosechas_pendientes_panel.dart';
+import '../recoleccion/recoleccion_service.dart';
 import '../recoleccion/recoleccion_screen.dart';
 import '../recoleccion/ver_recoleccion_screen.dart';
 import '../dashboard/estadisticas_screen.dart';
+import '../Calendario de actividades/calendario_tareas_screen.dart';
+import '../Calendario de actividades/tareas_service.dart';
+import 'aviso_tareas_home.dart';
+import 'pronostico_home.dart';
+import 'pronostico_service.dart';
+
+const _homeBackground = Color(0xFFF5F7F0);
+const _homeInk = Color(0xFF20352A);
+const _homeGreen = Color(0xFF28613E);
+const _homeLeaf = Color(0xFFE7F1E4);
+const _homeCherry = Color(0xFFA63340);
+const _homeBlush = Color(0xFFF9EAEC);
+const _homeMuted = Color(0xFF526458);
+const _homeBorder = Color(0xFFDCE7DA);
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -23,6 +56,10 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   int _currentIndex = 0;
+  final _summaryPages = PageController(
+    initialPage: 4000,
+    viewportFraction: 0.78,
+  );
   String _userName = 'Usuario';
 
   List<FincaModel> _fincas = [];
@@ -32,28 +69,79 @@ class _HomeScreenState extends State<HomeScreen> {
   int _totalTrabajadores = 0;
   String _loteTop = '-';
   double _loteTopKilos = 0;
-  double _totalKilosFinca = 0;
-  int _totalRegistros = 0;
-  List<Map<String, dynamic>> _actividadReciente = [];
+  double? _totalKilosFinca;
+  List<CosechaModel>? _cosechasFinca;
+  List<Liquidacion>? _liquidacionesFinca;
+  bool _reiniciandoContador = false;
+  bool _errorContador = false;
+  bool _contadorPendiente = false;
+  DateTime? _corteContador;
+  Timer? _actualizacionContador;
+  late final _servicioLiquidaciones = LiquidacionesService.paraUsuarioActual();
+  late final _tareasHome = TareasService().observar();
+  final _pronostico = PronosticoService();
+  late final RecoleccionService _recoleccion = RecoleccionService.paraSesion(
+    _uid,
+    alGuardarLocal: () {
+      if (mounted) _operaciones?.solicitarAvisos();
+    },
+    alConfirmar: (id, cosecha) async {
+      if (mounted) await _operaciones?.avisarCosechaConfirmada(id, cosecha);
+    },
+  );
+  late final _operaciones =
+      kIsWeb
+          ? null
+          : OperacionesFinca(_uid, _recoleccion.cola, (titulo, mensaje) {
+            if (mounted) {
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(SnackBar(content: Text('$titulo. $mensaje')));
+            }
+          });
+  late final AppLifecycleListener _ciclo;
 
   final List<StreamSubscription> _subs = [];
   StreamSubscription? _cosechasSub;
+  StreamSubscription? _liquidacionesSub;
   StreamSubscription? _lotesSub;
   StreamSubscription? _trabajadoresSub;
 
   @override
   void initState() {
     super.initState();
+    _ciclo = AppLifecycleListener(onResume: _sincronizar);
+    _sincronizar();
     _cargarNombreUsuario();
     _escucharFincas();
+    _subs.add(
+      FirebaseFirestore.instance.snapshotsInSync().listen(
+        (_) => _actualizarContador(),
+        onError: (Object _) {
+          if (mounted) _programarContador();
+        },
+      ),
+    );
+  }
+
+  void _sincronizar() {
+    unawaited(_recoleccion.cola?.sincronizar());
+    unawaited(_operaciones?.cola.sincronizar());
   }
 
   @override
   void dispose() {
+    _ciclo.dispose();
+    _operaciones?.dispose();
+    _recoleccion.cola?.dispose();
+    _summaryPages.dispose();
+    _actualizacionContador?.cancel();
     for (final s in _subs) s.cancel();
     _cosechasSub?.cancel();
+    _liquidacionesSub?.cancel();
     _lotesSub?.cancel();
     _trabajadoresSub?.cancel();
+    _pronostico.dispose();
     super.dispose();
   }
 
@@ -75,139 +163,198 @@ class _HomeScreenState extends State<HomeScreen> {
   void _escucharFincas() {
     final sub = FincaService.obtenerFincas().listen((fincas) {
       if (!mounted) return;
-      FincaModel? fincaActual;
-      if (_fincaSeleccionada != null) {
-        try {
-          fincaActual = fincas.firstWhere(
-            (f) => f.id == _fincaSeleccionada!.id,
-          );
-        } catch (_) {
-          fincaActual = null;
-        }
-      }
-      if (fincaActual == null && fincas.isNotEmpty) {
-        fincaActual = fincas.first;
-      }
-      setState(() {
-        _fincas = fincas;
-        _fincaSeleccionada = fincaActual;
-      });
-      if (fincaActual != null) {
-        _escucharDatosFinca(fincaActual);
+      final fincaActual =
+          fincas
+              .where((finca) => finca.id == _fincaSeleccionada?.id)
+              .firstOrNull ??
+          fincas.firstOrNull;
+      final cambioDeFinca = fincaActual?.id != _fincaSeleccionada?.id;
+      setState(() => _fincas = fincas);
+      if (cambioDeFinca) {
+        _seleccionarFinca(fincaActual);
       } else {
         setState(() {
-          _totalLotes = 0;
-          _totalTrabajadores = 0;
-          _loteTop = '-';
-          _loteTopKilos = 0;
-          _totalKilosFinca = 0;
-          _totalRegistros = 0;
-          _actividadReciente = [];
+          _fincaSeleccionada = fincaActual;
+          final corte = fincaActual?.reinicioRecoleccion;
+          if (corte != null &&
+              (_corteContador == null || corte.isAfter(_corteContador!))) {
+            _corteContador = corte;
+          }
         });
+        _programarContador();
       }
     });
     _subs.add(sub);
   }
 
-  void _escucharDatosFinca(FincaModel finca) {
-    final db = FirebaseFirestore.instance;
-    _lotesSub?.cancel();
-    _cosechasSub?.cancel();
-    _trabajadoresSub?.cancel();
-
-    _lotesSub = db
-        .collection('usuarios')
-        .doc(_uid)
-        .collection('fincas')
-        .doc(finca.id)
-        .collection('lotes')
-        .snapshots()
-        .listen((snap) {
-          if (mounted) setState(() => _totalLotes = snap.docs.length);
-        });
-
-    _trabajadoresSub = db
-        .collection('usuarios')
-        .doc(_uid)
-        .collection('trabajadores')
-        .where('fincaId', isEqualTo: finca.id)
-        .snapshots()
-        .listen((snap) {
-          if (mounted) setState(() => _totalTrabajadores = snap.docs.length);
-        });
-
-    _cosechasSub = db
-        .collection('usuarios')
-        .doc(_uid)
-        .collection('cosechas')
-        .where('fincaId', isEqualTo: finca.id)
-        .snapshots()
-        .listen((snap) {
-          if (!mounted) return;
-          final cosechas = snap.docs.map((doc) => doc.data()).toList();
-          cosechas.sort((a, b) {
-            final fa = DateTime.tryParse(a['fecha'] ?? '') ?? DateTime(2000);
-            final fb = DateTime.tryParse(b['fecha'] ?? '') ?? DateTime(2000);
-            return fb.compareTo(fa);
-          });
-
-          final totalKilos = cosechas.fold<double>(
-            0,
-            (sum, c) => sum + (c['kilos'] ?? 0).toDouble(),
-          );
-
-          final Map<String, double> kilosPorLote = {};
-          final Map<String, String> nombrePorLote = {};
-          for (final c in cosechas) {
-            final loteId = c['loteId'] ?? '';
-            kilosPorLote[loteId] =
-                (kilosPorLote[loteId] ?? 0) + (c['kilos'] ?? 0).toDouble();
-            nombrePorLote[loteId] = c['loteNombre'] ?? '';
-          }
-          String loteTop = '-';
-          double loteTopKilos = 0;
-          kilosPorLote.forEach((id, kilos) {
-            if (kilos > loteTopKilos) {
-              loteTopKilos = kilos;
-              loteTop = nombrePorLote[id] ?? '-';
-            }
-          });
-
-          final recientes =
-              cosechas.take(5).map((c) {
-                final fecha =
-                    DateTime.tryParse(c['fecha'] ?? '') ?? DateTime.now();
-                return {
-                  'titulo': 'Recolección registrada',
-                  'subtitulo':
-                      '${c['trabajadorNombre']} · ${c['loteNombre']} · ${(c['kilos'] ?? 0).toStringAsFixed(1)} kg',
-                  'fecha': fecha,
-                };
-              }).toList();
-
-          setState(() {
-            _totalKilosFinca = totalKilos;
-            _totalRegistros = cosechas.length;
-            _loteTop = loteTop;
-            _loteTopKilos = loteTopKilos;
-            _actividadReciente = recientes;
-          });
-        });
+  void _programarContador() {
+    _contadorPendiente = true;
+    _actualizacionContador?.cancel();
+    _actualizacionContador = Timer(
+      const Duration(milliseconds: 180),
+      _actualizarContador,
+    );
   }
 
-  void _onFincaChanged(FincaModel? finca) {
-    if (finca == null) return;
+  void _actualizarContador() {
+    final pendientes = _cosechasFinca;
+    final archivo = _liquidacionesFinca;
+    if (!mounted ||
+        !_contadorPendiente ||
+        pendientes == null ||
+        archivo == null) {
+      return;
+    }
+    _actualizacionContador?.cancel();
+    _contadorPendiente = false;
+    setState(() {
+      _totalKilosFinca = calcularKilosRecolectados(
+        pendientes: pendientes,
+        liquidaciones: archivo,
+        corte: _corteContador,
+      );
+    });
+  }
+
+  void _seleccionarFinca(FincaModel? finca) {
+    _lotesSub?.cancel();
+    _cosechasSub?.cancel();
+    _liquidacionesSub?.cancel();
+    _trabajadoresSub?.cancel();
+    _actualizacionContador?.cancel();
+
     setState(() {
       _fincaSeleccionada = finca;
       _totalLotes = 0;
       _totalTrabajadores = 0;
       _loteTop = '-';
       _loteTopKilos = 0;
-      _totalKilosFinca = 0;
-      _totalRegistros = 0;
-      _actividadReciente = [];
+      _totalKilosFinca = null;
+      _cosechasFinca = null;
+      _liquidacionesFinca = null;
+      _corteContador = finca?.reinicioRecoleccion;
+      _errorContador = false;
+      _contadorPendiente = false;
     });
-    _escucharDatosFinca(finca);
+    final id = finca?.id;
+    if (id == null) return;
+    _escucharDatosFinca(id);
+  }
+
+  void _escucharDatosFinca(String fincaId) {
+    final usuario = FirebaseFirestore.instance.collection('usuarios').doc(_uid);
+    bool activa() => mounted && _fincaSeleccionada?.id == fincaId;
+    void errorContador(Object error) {
+      if (activa()) setState(() => _errorContador = true);
+    }
+
+    _lotesSub = usuario
+        .collection('fincas')
+        .doc(fincaId)
+        .collection('lotes')
+        .snapshots()
+        .listen((snap) {
+          if (activa()) setState(() => _totalLotes = snap.docs.length);
+        });
+    _trabajadoresSub = usuario
+        .collection('trabajadores')
+        .where('fincaId', isEqualTo: fincaId)
+        .snapshots()
+        .listen((snap) {
+          if (activa()) setState(() => _totalTrabajadores = snap.docs.length);
+        });
+
+    _cosechasSub = RecoleccionService.obtenerCosechasPorFinca(fincaId).listen((
+      cosechas,
+    ) {
+      if (!activa()) return;
+      _cosechasFinca = cosechas;
+      _programarContador();
+
+      final kilosPorLote = <String, double>{};
+      final nombrePorLote = <String, String>{};
+      for (final cosecha in cosechas) {
+        if (!cosecha.kilos.isFinite || cosecha.kilos <= 0) continue;
+        kilosPorLote[cosecha.loteId] =
+            (kilosPorLote[cosecha.loteId] ?? 0) + cosecha.kilos;
+        nombrePorLote[cosecha.loteId] ??= cosecha.loteNombre;
+      }
+      String loteTop = '-';
+      double kilosTop = 0;
+      for (final lote in kilosPorLote.entries) {
+        if (lote.value > kilosTop) {
+          kilosTop = lote.value;
+          loteTop = nombrePorLote[lote.key] ?? '-';
+        }
+      }
+      setState(() {
+        _loteTop = loteTop;
+        _loteTopKilos = kilosTop;
+      });
+    }, onError: errorContador);
+
+    _liquidacionesSub = _servicioLiquidaciones
+        ?.historial(fincaId: fincaId)
+        .listen((archivo) {
+          if (!activa()) return;
+          _liquidacionesFinca = archivo;
+          _programarContador();
+        }, onError: errorContador);
+  }
+
+  void _onFincaChanged(FincaModel? finca) {
+    if (finca != null && finca.id != _fincaSeleccionada?.id) {
+      _seleccionarFinca(finca);
+    }
+  }
+
+  Future<void> _reiniciarContador() async {
+    final finca = _fincaSeleccionada;
+    final fincaId = finca?.id;
+    if (finca == null || fincaId == null || _reiniciandoContador) return;
+
+    setState(() => _reiniciandoContador = true);
+    try {
+      final confirmado = await showDialog<bool>(
+        context: context,
+        builder:
+            (context) => AlertDialog(
+              title: const Text('¿Reiniciar el contador?'),
+              content: Text(
+                'El total recolectado de ${finca.nombre} empezará de cero y sumará las próximas recolecciones.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: const Text('Cancelar'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: const Text('Reiniciar'),
+                ),
+              ],
+            ),
+      );
+      if (confirmado != true || !mounted) return;
+      await FincaService.reiniciarContadorRecoleccion(fincaId);
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Contador reiniciado.')));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'No se pudo reiniciar el contador. Inténtalo de nuevo.',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _reiniciandoContador = false);
+    }
   }
 
   Future<void> _abrirPrecioCafe() async {
@@ -233,13 +380,13 @@ class _HomeScreenState extends State<HomeScreen> {
       case 0:
         return _buildHomeBody();
       case 1:
-        return const VentasScreen();
+        return VentasScreen(operaciones: _operaciones);
       case 2:
         return const FincasScreen();
       case 3:
-        return const RecoleccionScreen();
+        return RecoleccionScreen(datos: _recoleccion);
       case 4:
-        return const EstadisticasScreen();
+        return EstadisticasScreen(fincaInicialId: _fincaSeleccionada?.id);
       default:
         return _buildHomeBody();
     }
@@ -247,10 +394,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFFF2F4F3),
-      body: _getPage(_currentIndex),
-      bottomNavigationBar: _buildBottomNav(),
+    return NavegacionInicio(
+      indice: _currentIndex,
+      seleccionar: (i) => setState(() => _currentIndex = i),
+      contenido: _getPage(_currentIndex),
     );
   }
 
@@ -258,214 +405,119 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildHomeBody() {
     return Scaffold(
-      backgroundColor: const Color(0xFFF2F4F3),
+      backgroundColor: _homeBackground,
       drawer: _buildDrawer(),
-      body: CustomScrollView(
-        slivers: [
-          // ── AppBar ──────────────────────────────────────────────────────
-          SliverAppBar(
-            backgroundColor: Colors.white,
-            elevation: 0,
-            pinned: true,
-            shadowColor: Colors.black12,
-            surfaceTintColor: Colors.white,
-            leading: Builder(
-              builder:
-                  (ctx) => IconButton(
-                    icon: const Icon(
-                      Icons.menu_rounded,
-                      color: AppColors.text,
-                      size: 26,
-                    ),
-                    onPressed: () => Scaffold.of(ctx).openDrawer(),
-                  ),
-            ),
-            title: RichText(
-              text: const TextSpan(
-                children: [
-                  TextSpan(
-                    text: 'Cafe',
-                    style: TextStyle(
-                      color: AppColors.secondary,
-                      fontSize: 22,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: -0.5,
-                    ),
-                  ),
-                  TextSpan(
-                    text: 'Conecta',
-                    style: TextStyle(
-                      color: AppColors.primary,
-                      fontSize: 22,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: -0.5,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            centerTitle: true,
-            actions: [
-              IconButton(
-                icon: const Icon(
-                  Icons.notifications_outlined,
-                  color: AppColors.text,
-                  size: 26,
-                ),
-                onPressed: () {},
-              ),
-            ],
-          ),
-
-          SliverToBoxAdapter(
+      appBar: AppBar(
+        backgroundColor: Colors.white,
+        foregroundColor: _homeInk,
+        surfaceTintColor: Colors.transparent,
+        title: const Text(
+          'CaféConecta',
+          style: TextStyle(fontWeight: FontWeight.w800),
+        ),
+      ),
+      body: SingleChildScrollView(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1200),
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 20, 16, 30),
+              padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // ── Bienvenida ─────────────────────────────────────────
                   _buildGreetingSection(),
-                  const SizedBox(height: 16),
-
-                  // ── Selector finca ─────────────────────────────────────
-                  _buildFincaSelector(),
-                  const SizedBox(height: 20),
-
-                  // ── Tarjetas resumen ───────────────────────────────────
-                  _buildSummaryGrid(),
                   const SizedBox(height: 24),
-
-                  // ── Acciones rápidas ───────────────────────────────────
-                  _sectionTitle('Acciones rápidas', Icons.bolt_outlined),
-                  const SizedBox(height: 14),
+                  _sectionTitle('Resumen de la finca'),
+                  const SizedBox(height: 12),
+                  _buildSummaryCarousel(),
+                  const SizedBox(height: 28),
                   _buildActionButtons(),
-                  const SizedBox(height: 24),
-
-                  // ── Tarjeta Ver Ventas ─────────────────────────────────
-                  _buildVerVentasCard(),
-                  const SizedBox(height: 24),
-
-                  // ── Actividad reciente ─────────────────────────────────
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      _sectionTitle(
-                        'Actividad reciente',
-                        Icons.history_outlined,
-                      ),
-                      TextButton(
-                        onPressed: () => setState(() => _currentIndex = 3),
-                        child: const Text(
-                          'Ver todo',
-                          style: TextStyle(
-                            color: AppColors.primary,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  _buildRecentActivity(),
+                  const SizedBox(height: 28),
+                  AvisoTareasHome(tareas: _tareasHome),
+                  if (_recoleccion.cola case final cola?)
+                    CosechasPendientesPanel(cola: cola),
+                  const SizedBox(height: 12),
+                  PronosticoHome(servicio: _pronostico),
                 ],
               ),
             ),
           ),
-        ],
+        ),
       ),
     );
   }
-
-  // ── Bienvenida ──────────────────────────────────────────────────────────────
 
   Widget _buildGreetingSection() {
     return Container(
-      padding: const EdgeInsets.all(20),
+      width: double.infinity,
+      clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          colors: [Color(0xFF1B5E20), Color(0xFF2E7D32)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
+        color: _homeLeaf,
+        border: Border.all(color: _homeBorder),
         borderRadius: BorderRadius.circular(24),
-        boxShadow: [
-          BoxShadow(
-            color: AppColors.primary.withOpacity(0.35),
-            blurRadius: 16,
-            offset: const Offset(0, 6),
-          ),
-        ],
       ),
-      child: Row(
+      child: Stack(
         children: [
-          // Avatar con inicial
-          Container(
-            width: 58,
-            height: 58,
-            decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.2),
-              shape: BoxShape.circle,
-              border: Border.all(
-                color: Colors.white.withOpacity(0.4),
-                width: 2,
-              ),
-            ),
-            child: Center(
-              child: Text(
-                _userName.isNotEmpty ? _userName[0].toUpperCase() : 'U',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 24,
-                  fontWeight: FontWeight.bold,
+          Positioned.fill(
+            child: FractionallySizedBox(
+              alignment: Alignment.centerRight,
+              widthFactor: 0.52,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  image: DecorationImage(
+                    image: MemoryImage(coffeePhoto),
+                    fit: BoxFit.cover,
+                    alignment: Alignment.centerRight,
+                  ),
+                ),
+                child: const DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [_homeLeaf, Color(0xE6E7F1E4), Color(0x00E7F1E4)],
+                      stops: [0, 0.34, 0.96],
+                    ),
+                  ),
                 ),
               ),
             ),
           ),
-          const SizedBox(width: 16),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Bienvenido de nuevo',
-                  style: TextStyle(
-                    color: Colors.white70,
-                    fontSize: 12,
-                    letterSpacing: 0.3,
-                  ),
-                ),
-                Text(
-                  _userName,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 22,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: -0.3,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.15),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: const Row(
+          FractionallySizedBox(
+            alignment: Alignment.centerLeft,
+            widthFactor: 0.67,
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 420),
+                  child: Column(
                     mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Icon(Icons.eco_outlined, color: Colors.white70, size: 12),
-                      SizedBox(width: 4),
                       Text(
-                        'Caficultor · Colombia',
-                        style: TextStyle(color: Colors.white70, fontSize: 11),
+                        'Hola, $_userName',
+                        style: const TextStyle(
+                          color: _homeInk,
+                          fontSize: 30,
+                          height: 1.12,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -0.8,
+                        ),
                       ),
+                      const SizedBox(height: 16),
+                      const Text(
+                        'Seleccionar finca',
+                        style: TextStyle(
+                          color: _homeInk,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      _buildFincaSelector(),
                     ],
                   ),
                 ),
-              ],
+              ),
             ),
           ),
         ],
@@ -473,787 +525,495 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  // ── Selector de finca ───────────────────────────────────────────────────────
-
   Widget _buildFincaSelector() {
     if (_fincas.isEmpty) {
-      return Container(
-        padding: const EdgeInsets.all(16),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(16),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withOpacity(0.05),
-              blurRadius: 8,
-              offset: const Offset(0, 2),
-            ),
-          ],
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                color: AppColors.primary.withOpacity(0.1),
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(
-                Icons.landscape_outlined,
-                color: AppColors.primary,
-                size: 22,
-              ),
-            ),
-            const SizedBox(width: 12),
-            const Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Sin fincas registradas',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: AppColors.text,
-                      fontSize: 14,
-                    ),
-                  ),
-                  Text(
-                    'Registra tu primera finca para comenzar',
-                    style: TextStyle(color: AppColors.textLight, fontSize: 11),
-                  ),
-                ],
-              ),
-            ),
-            GestureDetector(
-              onTap: () => setState(() => _currentIndex = 2),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 9,
-                ),
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [Color(0xFF2E7D32), Color(0xFF43A047)],
-                  ),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: const Text(
-                  'Agregar',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
+      return FilledButton.icon(
+        style: FilledButton.styleFrom(backgroundColor: _homeGreen),
+        onPressed: () => setState(() => _currentIndex = 2),
+        icon: const Icon(Icons.add, size: 18),
+        label: const Text('Agregar finca'),
       );
     }
 
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 4, 12, 4),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.06),
-            blurRadius: 10,
-            offset: const Offset(0, 3),
-          ),
-        ],
-        border: Border.all(color: AppColors.primary.withOpacity(0.2)),
-      ),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<FincaModel>(
-          value: _fincaSeleccionada,
-          isExpanded: true,
-          icon: Container(
-            padding: const EdgeInsets.all(6),
-            decoration: BoxDecoration(
-              color: AppColors.primary.withOpacity(0.1),
-              shape: BoxShape.circle,
-            ),
-            child: const Icon(
-              Icons.keyboard_arrow_down_rounded,
-              color: AppColors.primary,
-              size: 18,
-            ),
-          ),
-          hint: const Text('Selecciona una finca'),
-          items:
-              _fincas.map((finca) {
-                return DropdownMenuItem<FincaModel>(
+    return Semantics(
+      label: 'Finca seleccionada',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          border: Border.all(color: _homeBorder),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: DropdownButtonHideUnderline(
+          child: DropdownButton<FincaModel>(
+            borderRadius: BorderRadius.circular(14),
+            dropdownColor: Colors.white,
+            iconEnabledColor: _homeGreen,
+            icon: const Icon(Icons.expand_more_rounded),
+            value: _fincaSeleccionada,
+            isExpanded: true,
+            hint: const Text('Selecciona una finca'),
+            items: [
+              for (final finca in _fincas)
+                DropdownMenuItem(
                   value: finca,
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 36,
-                        height: 36,
-                        decoration: BoxDecoration(
-                          color: AppColors.primary.withOpacity(0.1),
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(
-                          Icons.landscape_outlined,
-                          color: AppColors.primary,
-                          size: 18,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Text(
-                              finca.nombre,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
-                                color: AppColors.text,
-                              ),
-                            ),
-                            Text(
-                              '${finca.municipio}, ${finca.departamento}',
-                              style: const TextStyle(
-                                fontSize: 11,
-                                color: AppColors.textLight,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              }).toList(),
-          selectedItemBuilder: (context) {
-            return _fincas.map((finca) {
-              return Row(
-                children: [
-                  Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      color: AppColors.primary.withOpacity(0.1),
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(
-                      Icons.landscape_outlined,
-                      color: AppColors.primary,
-                      size: 18,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         finca.nombre,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 14,
-                          color: AppColors.text,
+                          color: _homeInk,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
                       Text(
                         '${finca.municipio}, ${finca.departamento}',
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: AppColors.textLight,
-                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: _homeMuted, fontSize: 11),
                       ),
                     ],
                   ),
-                ],
-              );
-            }).toList();
-          },
-          onChanged: _onFincaChanged,
+                ),
+            ],
+            onChanged: _onFincaChanged,
+          ),
         ),
       ),
     );
   }
 
-  // ── Grid resumen ────────────────────────────────────────────────────────────
+  Widget _buildSummaryCarousel() {
+    final cards = [
+      _buildInfoCard(
+        icon: Icons.scale_outlined,
+        photo: totalRecolectadoPhoto,
+        title: 'Total recolectado',
+        value:
+            _totalKilosFinca == null
+                ? '—'
+                : '${formatoNumero(_totalKilosFinca!)} kg',
+        subtitle:
+            _errorContador
+                ? 'No se pudo cargar el total'
+                : _corteContador == null
+                ? 'Histórico de la finca'
+                : 'Desde el último reinicio',
+        accion: IconButton.filledTonal(
+          tooltip: 'Reiniciar contador de kilos',
+          icon: const Icon(Icons.refresh_rounded),
+          onPressed:
+              _totalKilosFinca == null || _errorContador || _reiniciandoContador
+                  ? null
+                  : _reiniciarContador,
+        ),
+      ),
+      _buildInfoCard(
+        icon: Icons.grass_outlined,
+        photo: lotesActivosPhoto,
+        title: 'Lotes activos',
+        value: formatoNumero(_totalLotes),
+        subtitle: _fincaSeleccionada?.nombre ?? '-',
+      ),
+      _buildInfoCard(
+        icon: Icons.people_outline,
+        photo: trabajadoresPhoto,
+        title: 'Trabajadores',
+        value: formatoNumero(_totalTrabajadores),
+        subtitle: 'en esta finca',
+      ),
+      _buildInfoCard(
+        icon: Icons.emoji_events_outlined,
+        photo: loteTopPhoto,
+        title: 'Lote top',
+        value: _loteTop,
+        subtitle:
+            _loteTopKilos > 0
+                ? '${formatoNumero(_loteTopKilos, decimales: 0)} kg total'
+                : 'Sin datos',
+      ),
+    ];
 
-  Widget _buildSummaryGrid() {
-    return Column(
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: _buildInfoCard(
-                icon: Icons.scale_outlined,
-                iconColor: AppColors.primary,
-                iconBg: const Color(0xFFE8F5E9),
-                title: 'Total recolectado',
-                value: '${_totalKilosFinca.toStringAsFixed(1)} kg',
-                subtitle: '$_totalRegistros registros',
-              ),
+    final scrollBehavior = ScrollConfiguration.of(context);
+    final textScale = MediaQuery.textScalerOf(context);
+    final cardHeight =
+        192.0 + (textScale.scale(13) - 13).clamp(0.0, double.infinity) * 10;
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 620),
+        child: SizedBox(
+          height: cardHeight,
+          child: PageView.builder(
+            controller: _summaryPages,
+            allowImplicitScrolling: true,
+            scrollBehavior: scrollBehavior.copyWith(
+              dragDevices: {
+                ...scrollBehavior.dragDevices,
+                PointerDeviceKind.mouse,
+              },
             ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildInfoCard(
-                icon: Icons.grass_outlined,
-                iconColor: const Color(0xFF00838F),
-                iconBg: const Color(0xFFE0F7FA),
-                title: 'Lotes activos',
-                value: '$_totalLotes',
-                subtitle: _fincaSeleccionada?.nombre ?? '-',
-              ),
-            ),
-          ],
+            itemBuilder:
+                (context, index) => Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: cards[index % cards.length],
+                ),
+          ),
         ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: _buildInfoCard(
-                icon: Icons.people_outline,
-                iconColor: const Color(0xFF1565C0),
-                iconBg: const Color(0xFFE3F2FD),
-                title: 'Trabajadores',
-                value: '$_totalTrabajadores',
-                subtitle: 'en esta finca',
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildInfoCard(
-                icon: Icons.emoji_events_outlined,
-                iconColor: const Color(0xFFF57F17),
-                iconBg: const Color(0xFFFFF8E1),
-                title: 'Lote top',
-                value: _loteTop,
-                subtitle:
-                    _loteTopKilos > 0
-                        ? '${_loteTopKilos.toStringAsFixed(0)} kg total'
-                        : 'Sin datos',
-              ),
-            ),
-          ],
-        ),
-      ],
+      ),
     );
   }
 
   Widget _buildInfoCard({
     required IconData icon,
-    required Color iconColor,
-    required Color iconBg,
+    required Uint8List photo,
     required String title,
     required String value,
     required String subtitle,
+    Widget? accion,
   }) {
     return Container(
-      padding: const EdgeInsets.all(16),
+      constraints: const BoxConstraints(minHeight: 150),
       decoration: BoxDecoration(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        boxShadow: [
-          BoxShadow(
-            color: iconColor.withOpacity(0.08),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: _homeBorder),
+        image: DecorationImage(image: MemoryImage(photo), fit: BoxFit.fill),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Stack(
         children: [
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Container(
-                width: 44,
-                height: 44,
-                decoration: BoxDecoration(
-                  color: iconBg,
-                  borderRadius: BorderRadius.circular(13),
+              Expanded(
+                flex: 56,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 14, 4, 14),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(icon, color: const Color(0xFF405432), size: 18),
+                      const SizedBox(height: 6),
+                      Text(
+                        title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.black87,
+                          fontWeight: FontWeight.w600,
+                          fontSize: 13,
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      Text(
+                        value,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.black,
+                          fontSize: 24,
+                          height: 1.15,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      Text(
+                        subtitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.black87,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                child: Icon(icon, color: iconColor, size: 22),
               ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: iconColor.withOpacity(0.08),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Icon(
-                  Icons.trending_up,
-                  color: iconColor.withOpacity(0.6),
-                  size: 14,
-                ),
-              ),
+              const Spacer(flex: 44),
             ],
           ),
-          const SizedBox(height: 14),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 20,
-              fontWeight: FontWeight.bold,
-              color: iconColor,
-            ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          const SizedBox(height: 3),
-          Text(
-            title,
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: AppColors.text,
-            ),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            subtitle,
-            style: const TextStyle(fontSize: 10, color: AppColors.textLight),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
+          if (accion != null) Positioned(top: 4, right: 4, child: accion),
         ],
       ),
     );
   }
 
-  // ── Botones de acción ───────────────────────────────────────────────────────
-
-  Widget _buildActionButtons() {
-    return Column(
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: _buildActionBtn(
-                icon: Icons.shopping_basket_outlined,
-                label: 'Registrar\nCosecha',
-                color: AppColors.primary,
-                bgColor: const Color(0xFFE8F5E9),
-                onTap: () => setState(() => _currentIndex = 3),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildActionBtn(
-                icon: Icons.bar_chart_outlined,
-                label: 'Ver\nRecolección',
-                color: const Color(0xFF00838F),
-                bgColor: const Color(0xFFE0F7FA),
-                onTap:
-                    () => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => const VerRecoleccionScreen(),
-                      ),
-                    ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: _buildActionBtn(
-                icon: Icons.coffee_outlined,
-                label: 'Ver precio\ndel café',
-                color: const Color(0xFF5D4037),
-                bgColor: const Color(0xFFEFEBE9),
-                onTap: _abrirPrecioCafe,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: _buildActionBtn(
-                icon: Icons.receipt_long_outlined,
-                label: 'Liquidación\ntrabajadores',
-                color: const Color(0xFF1565C0),
-                bgColor: const Color(0xFFE3F2FD),
-                onTap:
-                    () => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => const LiquidacionScreen(),
-                      ),
-                    ),
-              ),
-            ),
-          ],
-        ),
-      ],
-    );
+  void _abrirHistorial() {
+    Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => const VerRecoleccionScreen()));
   }
 
-  Widget _buildActionBtn({
-    required IconData icon,
-    required String label,
-    required Color color,
-    required Color bgColor,
-    required VoidCallback onTap,
-  }) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.all(18),
-        decoration: BoxDecoration(
-          color: bgColor,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: color.withOpacity(0.12)),
-          boxShadow: [
-            BoxShadow(
-              color: color.withOpacity(0.1),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              width: 48,
-              height: 48,
-              decoration: BoxDecoration(
-                color: color.withOpacity(0.15),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Icon(icon, color: color, size: 24),
-            ),
-            const SizedBox(height: 14),
-            Text(
-              label,
-              style: TextStyle(
-                color: color,
-                fontSize: 13,
-                fontWeight: FontWeight.bold,
-                height: 1.4,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Text(
-                  'Abrir',
-                  style: TextStyle(
-                    color: color.withOpacity(0.6),
-                    fontSize: 11,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-                const SizedBox(width: 4),
-                Icon(
-                  Icons.arrow_forward_rounded,
-                  color: color.withOpacity(0.6),
-                  size: 13,
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  // ── Tarjeta Ver Ventas ──────────────────────────────────────────────────────
-
-  Widget _buildVerVentasCard() {
-    return GestureDetector(
-      onTap: () => setState(() => _currentIndex = 1),
-      child: Container(
-        padding: const EdgeInsets.all(20),
-        decoration: BoxDecoration(
-          gradient: const LinearGradient(
-            colors: [Color(0xFFC62828), Color(0xFFE53935)],
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-          ),
-          borderRadius: BorderRadius.circular(22),
-          boxShadow: [
-            BoxShadow(
-              color: AppColors.secondary.withOpacity(0.35),
-              blurRadius: 16,
-              offset: const Offset(0, 6),
-            ),
-          ],
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 60,
-              height: 60,
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.15),
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: const Icon(
-                Icons.sell_outlined,
-                color: Colors.white,
-                size: 32,
-              ),
-            ),
-            const SizedBox(width: 18),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Ver Ventas',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  const Text(
-                    'Consulta y registra las ventas de tu café',
-                    style: TextStyle(color: Colors.white70, fontSize: 12),
-                  ),
-                  const SizedBox(height: 12),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          'Abrir',
-                          style: TextStyle(
-                            color: AppColors.secondary,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13,
-                          ),
-                        ),
-                        SizedBox(width: 6),
-                        Icon(
-                          Icons.arrow_forward_rounded,
-                          color: AppColors.secondary,
-                          size: 16,
-                        ),
+  void _abrirLiquidaciones() {
+    final fincaId = _fincaSeleccionada?.id;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder:
+            (_) => DefaultTabController(
+              length: 2,
+              child: MarcoLiquidacion(
+                titulo: 'Liquidaciones',
+                child: Column(
+                  children: [
+                    const TabBar(
+                      labelColor: verdeLiquidacion,
+                      indicatorColor: verdeLiquidacion,
+                      tabs: [
+                        Tab(text: 'Kilos pendientes'),
+                        Tab(text: 'Comprobantes'),
                       ],
                     ),
-                  ),
-                ],
+                    Expanded(
+                      child: TabBarView(
+                        children: [
+                          LiquidacionScreen(
+                            integrada: true,
+                            fincaInicialId: fincaId,
+                            operaciones: _operaciones,
+                          ),
+                          const HistorialLiquidacionesScreen(integrada: true),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ],
-        ),
       ),
     );
   }
 
-  // ── Actividad reciente ──────────────────────────────────────────────────────
+  void _abrirDeudasTrabajador() {
+    final fincaId = _fincaSeleccionada?.id;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => DeudasTrabajadorScreen(fincaId: fincaId),
+      ),
+    );
+  }
 
-  Widget _buildRecentActivity() {
-    if (_actividadReciente.isEmpty) {
-      return Container(
-        padding: const EdgeInsets.all(24),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(20),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withOpacity(0.05),
-              blurRadius: 10,
-              offset: const Offset(0, 3),
+  void _abrirHistorialDeudas() {
+    final fincaId = _fincaSeleccionada?.id;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder:
+            (_) => DeudasTrabajadorScreen(verHistorial: true, fincaId: fincaId),
+      ),
+    );
+  }
+
+  void _abrirLiquidarTrabajador() {
+    final fincaId = _fincaSeleccionada?.id;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder:
+            (_) => LiquidacionScreen(
+              fincaInicialId: fincaId,
+              operaciones: _operaciones,
             ),
+      ),
+    );
+  }
+
+  void _abrirGastosFinca() {
+    final fincaId = _fincaSeleccionada?.id;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => GastosFincaScreen(fincaInicialId: fincaId),
+      ),
+    );
+  }
+
+  Widget _buildActionButtons() {
+    final actions = <(IconData, String, VoidCallback)>[
+      (
+        Icons.add_rounded,
+        'Registrar cosecha',
+        () => setState(() => _currentIndex = 3),
+      ),
+      (Icons.history_rounded, 'Ver recolección', _abrirHistorial),
+      (
+        Icons.calendar_month_outlined,
+        'Calendario de tareas',
+        () => Navigator.of(context).push(CalendarioTareasScreen.ruta()),
+      ),
+      (
+        Icons.receipt_long_outlined,
+        'Liquidar trabajador',
+        _abrirLiquidarTrabajador,
+      ),
+      (Icons.coffee_outlined, 'Precio del café', _abrirPrecioCafe),
+      (Icons.manage_history_outlined, 'Liquidaciones', _abrirLiquidaciones),
+      (
+        Icons.account_balance_wallet_outlined,
+        'Gastos de finca',
+        _abrirGastosFinca,
+      ),
+    ];
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final columns = switch (constraints.maxWidth) {
+          >= 1050 => 7,
+          >= 820 => 4,
+          >= 620 => 3,
+          >= 270 => 2,
+          _ => 1,
+        };
+        const gap = 10.0;
+        final width = (constraints.maxWidth - gap * (columns - 1)) / columns;
+        return Wrap(
+          spacing: gap,
+          runSpacing: gap,
+          children: [
+            for (final (index, action) in actions.indexed)
+              SizedBox(
+                width:
+                    index == actions.length - 1 && actions.length % columns == 1
+                        ? constraints.maxWidth
+                        : width,
+                child: Material(
+                  color: index == 0 ? _homeGreen : Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    side: BorderSide(
+                      color: index == 0 ? _homeGreen : _homeBorder,
+                    ),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: action.$3,
+                    child: Padding(
+                      padding: const EdgeInsets.all(13),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(8),
+                                decoration: BoxDecoration(
+                                  color:
+                                      index == 2 || index == 4
+                                          ? _homeBlush
+                                          : _homeLeaf,
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Icon(
+                                  action.$1,
+                                  size: 20,
+                                  color:
+                                      index == 2 || index == 4
+                                          ? _homeCherry
+                                          : _homeGreen,
+                                ),
+                              ),
+                              Icon(
+                                Icons.arrow_outward_rounded,
+                                size: 16,
+                                color: index == 0 ? Colors.white : _homeMuted,
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 9),
+                          Text(
+                            action.$2,
+                            style: TextStyle(
+                              color: index == 0 ? Colors.white : _homeInk,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            SizedBox(width: constraints.maxWidth, child: _accesosDeudas()),
           ],
-        ),
-        child: Center(
+        );
+      },
+    );
+  }
+
+  Widget _accesosDeudas() => Material(
+    color: Colors.white,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(16),
+      side: const BorderSide(color: _homeBorder),
+    ),
+    clipBehavior: Clip.antiAlias,
+    child: IntrinsicHeight(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            child: _accionDeudas(
+              Icons.account_balance_wallet_outlined,
+              'Deudas de trabajador',
+              _abrirDeudasTrabajador,
+            ),
+          ),
+          const VerticalDivider(width: 1, thickness: 1, color: _homeBorder),
+          Expanded(
+            child: _accionDeudas(
+              Icons.receipt_long_outlined,
+              'Ver deudas',
+              _abrirHistorialDeudas,
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget _accionDeudas(IconData icono, String texto, VoidCallback abrir) =>
+      InkWell(
+        onTap: abrir,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
           child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Container(
-                width: 56,
-                height: 56,
-                decoration: BoxDecoration(
-                  color: AppColors.primary.withOpacity(0.08),
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(
-                  Icons.history_outlined,
-                  color: AppColors.primary.withOpacity(0.4),
-                  size: 28,
-                ),
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Sin actividad reciente',
-                style: TextStyle(
-                  color: AppColors.text,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 4),
-              const Text(
-                'Las recolecciones registradas aparecerán aquí',
-                style: TextStyle(color: AppColors.textLight, fontSize: 12),
+              Icon(icono, color: _homeGreen, size: 22),
+              const SizedBox(height: 6),
+              Text(
+                texto,
                 textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: _homeInk,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ],
           ),
         ),
       );
-    }
 
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.05),
-            blurRadius: 10,
-            offset: const Offset(0, 3),
-          ),
-        ],
-      ),
-      child: Column(
-        children:
-            _actividadReciente.asMap().entries.map((entry) {
-              final i = entry.key;
-              final item = entry.value;
-              final fecha = item['fecha'] as DateTime;
-              final meses = [
-                'ene',
-                'feb',
-                'mar',
-                'abr',
-                'may',
-                'jun',
-                'jul',
-                'ago',
-                'sep',
-                'oct',
-                'nov',
-                'dic',
-              ];
-              final timeStr =
-                  '${fecha.day} ${meses[fecha.month - 1]}, ${_pad(fecha.hour)}:${_pad(fecha.minute)}';
-              final isLast = i == _actividadReciente.length - 1;
-
-              return Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 42,
-                          height: 42,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFE8F5E9),
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: const Icon(
-                            Icons.shopping_basket_outlined,
-                            color: AppColors.primary,
-                            size: 20,
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                item['titulo'] ?? '',
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
-                                  color: AppColors.text,
-                                ),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                item['subtitulo'] ?? '',
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  color: AppColors.textLight,
-                                ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          timeStr,
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: AppColors.textLight,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (!isLast)
-                    const Divider(height: 1, indent: 70, endIndent: 16),
-                ],
-              );
-            }).toList(),
-      ),
-    );
-  }
-
-  String _pad(int n) => n.toString().padLeft(2, '0');
-
-  Widget _sectionTitle(String title, IconData icon) {
-    return Row(
-      children: [
-        Container(
-          padding: const EdgeInsets.all(7),
-          decoration: BoxDecoration(
-            color: AppColors.primary.withOpacity(0.1),
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Icon(icon, color: AppColors.primary, size: 16),
-        ),
-        const SizedBox(width: 10),
-        Text(
-          title,
-          style: const TextStyle(
-            fontSize: 16,
-            fontWeight: FontWeight.bold,
-            color: AppColors.text,
-          ),
-        ),
-      ],
-    );
-  }
-
-  // ── Drawer ──────────────────────────────────────────────────────────────────
+  Widget _sectionTitle(String title) => Text(
+    title,
+    style: const TextStyle(
+      letterSpacing: -0.5,
+      fontSize: 23,
+      fontWeight: FontWeight.w800,
+      color: _homeInk,
+    ),
+  );
 
   Widget _buildDrawer() {
     return Drawer(
+      backgroundColor: Colors.white,
       child: ListView(
         padding: EdgeInsets.zero,
         children: [
           DrawerHeader(
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                colors: [Color(0xFF1B5E20), Color(0xFF2E7D32)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-            ),
+            decoration: const BoxDecoration(color: _homeGreen),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisAlignment: MainAxisAlignment.end,
@@ -1308,7 +1068,7 @@ class _HomeScreenState extends State<HomeScreen> {
             Navigator.pop(context);
             setState(() => _currentIndex = 3);
           }),
-          _drawerItem(Icons.bar_chart_outlined, 'Ver Recolección', () {
+          _drawerItem(Icons.bar_chart_outlined, 'Ver recolección', () {
             Navigator.pop(context);
             Navigator.of(context).push(
               MaterialPageRoute(builder: (_) => const VerRecoleccionScreen()),
@@ -1322,15 +1082,31 @@ class _HomeScreenState extends State<HomeScreen> {
             Navigator.pop(context);
             _abrirPrecioCafe();
           }),
-          _drawerItem(Icons.receipt_long_outlined, 'Liquidación', () {
+          _drawerItem(Icons.manage_history_outlined, 'Liquidaciones', () {
             Navigator.pop(context);
-            Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const LiquidacionScreen()),
-            );
+            _abrirLiquidaciones();
+          }),
+          _drawerItem(
+            Icons.account_balance_wallet_outlined,
+            'Deudas de trabajador',
+            () {
+              Navigator.pop(context);
+              _abrirDeudasTrabajador();
+            },
+          ),
+          _drawerItem(Icons.receipt_long_outlined, 'Liquidar trabajador', () {
+            Navigator.pop(context);
+            _abrirLiquidarTrabajador();
           }),
           const Divider(),
-          _drawerItem(Icons.logout, 'Cerrar sesión', () {
+          _drawerItem(Icons.logout, 'Cerrar sesión', () async {
             Navigator.pop(context);
+            await FirebaseAuth.instance.signOut();
+            if (!mounted) return;
+            Navigator.of(context).pushAndRemoveUntil(
+              MaterialPageRoute(builder: (_) => const LoginScreen()),
+              (_) => false,
+            );
           }, color: AppColors.secondary),
         ],
       ),
@@ -1344,79 +1120,18 @@ class _HomeScreenState extends State<HomeScreen> {
     Color? color,
   }) {
     return ListTile(
-      leading: Icon(icon, color: color ?? AppColors.text, size: 22),
+      leading: Icon(icon, color: color ?? _homeGreen, size: 22),
       title: Text(
         title,
-        style: TextStyle(
-          color: color ?? AppColors.text,
-          fontWeight: FontWeight.w500,
-        ),
+        style: TextStyle(color: color ?? _homeInk, fontWeight: FontWeight.w500),
       ),
       onTap: onTap,
     );
   }
 
-  // ── Bottom Navigation ───────────────────────────────────────────────────────
-
-  Widget _buildBottomNav() {
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.08),
-            blurRadius: 12,
-            offset: const Offset(0, -3),
-          ),
-        ],
-      ),
-      child: BottomNavigationBar(
-        currentIndex: _currentIndex,
-        onTap: (i) => setState(() => _currentIndex = i),
-        type: BottomNavigationBarType.fixed,
-        backgroundColor: Colors.white,
-        selectedItemColor: AppColors.primary,
-        unselectedItemColor: AppColors.textLight,
-        selectedLabelStyle: const TextStyle(
-          fontWeight: FontWeight.w700,
-          fontSize: 11,
-        ),
-        unselectedLabelStyle: const TextStyle(fontSize: 11),
-        elevation: 0,
-        items: const [
-          BottomNavigationBarItem(
-            icon: Icon(Icons.home_outlined),
-            activeIcon: Icon(Icons.home),
-            label: 'Inicio',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.sell_outlined),
-            activeIcon: Icon(Icons.sell),
-            label: 'Ventas',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.landscape_outlined),
-            activeIcon: Icon(Icons.landscape),
-            label: 'Fincas',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.shopping_basket_outlined),
-            activeIcon: Icon(Icons.shopping_basket),
-            label: 'Recolección',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.bar_chart_outlined),
-            activeIcon: Icon(Icons.bar_chart),
-            label: 'Estadísticas',
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildPageWrapper(String title, IconData icon, Color color) {
     return Scaffold(
-      backgroundColor: const Color(0xFFF2F4F3),
+      backgroundColor: const Color(0xFF10110F),
       appBar: AppBar(
         backgroundColor: Colors.white,
         elevation: 0,

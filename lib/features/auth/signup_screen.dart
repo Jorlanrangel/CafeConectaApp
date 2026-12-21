@@ -250,53 +250,61 @@ class _SignupScreenState extends State<SignupScreen> {
         ),
       ),
       body: SafeArea(
-        child: Column(
-          children: [
-            // Barra de progreso
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 8),
-              child: Row(
-                children: List.generate(3, (i) {
-                  return Expanded(
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 300),
-                      margin: EdgeInsets.only(right: i < 2 ? 6 : 0),
-                      height: 5,
-                      decoration: BoxDecoration(
-                        color:
-                            i <= _currentPage
-                                ? AppColors.primary
-                                : AppColors.border,
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                    ),
-                  );
-                }),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(left: 28, bottom: 6),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  'Paso ${_currentPage + 1} de 3',
-                  style: const TextStyle(
-                    color: AppColors.textLight,
-                    fontSize: 12,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 580),
+            child: Column(
+              children: [
+                // Barra de progreso
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 28,
+                    vertical: 8,
+                  ),
+                  child: Row(
+                    children: List.generate(3, (i) {
+                      return Expanded(
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 300),
+                          margin: EdgeInsets.only(right: i < 2 ? 6 : 0),
+                          height: 5,
+                          decoration: BoxDecoration(
+                            color:
+                                i <= _currentPage
+                                    ? AppColors.primary
+                                    : AppColors.border,
+                            borderRadius: BorderRadius.circular(3),
+                          ),
+                        ),
+                      );
+                    }),
                   ),
                 ),
-              ),
-            ),
+                Padding(
+                  padding: const EdgeInsets.only(left: 28, bottom: 6),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Paso ${_currentPage + 1} de 3',
+                      style: const TextStyle(
+                        color: AppColors.textLight,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                ),
 
-            // Páginas
-            Expanded(
-              child: PageView(
-                controller: _pageCtrl,
-                physics: const NeverScrollableScrollPhysics(),
-                children: [_buildPage1(), _buildPage2(), _buildPage3()],
-              ),
+                // Páginas
+                Expanded(
+                  child: PageView(
+                    controller: _pageCtrl,
+                    physics: const NeverScrollableScrollPhysics(),
+                    children: [_buildPage1(), _buildPage2(), _buildPage3()],
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );

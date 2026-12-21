@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../core/formateador_numero_colombia.dart';
+import '../../core/formatos_colombia.dart';
 import '../../core/theme/app_theme.dart';
 import 'lote_model.dart';
 import 'lote_service.dart';
@@ -90,7 +92,7 @@ class _RegistrarLoteScreenState extends State<RegistrarLoteScreen>
     try {
       final lote = LoteModel(
         nombre: _nombreCtrl.text.trim(),
-        altura: double.parse(_alturaCtrl.text.trim()),
+        altura: leerNumeroColombia(_alturaCtrl.text, decimales: 0)!,
         variedad: _variedad!,
         fincaId: widget.fincaId,
         creadoEn: DateTime.now(),
@@ -242,22 +244,19 @@ class _RegistrarLoteScreenState extends State<RegistrarLoteScreen>
                     _buildField(
                       controller: _alturaCtrl,
                       label: 'Altura del lote',
-                      hint: 'Ej: 1700',
+                      hint: 'Ej: 1.700',
                       icon: Icons.terrain_outlined,
                       suffix: 'msnm',
                       keyboardType: TextInputType.number,
-                      inputFormatters: [
-                        FilteringTextInputFormatter.digitsOnly,
-                        LengthLimitingTextInputFormatter(5),
-                      ],
+                      inputFormatters: const [FormateadorNumeroColombia(decimales: 0, maxEnteros: 5)],
                       validator: (v) {
                         if (v == null || v.trim().isEmpty) {
                           return 'Ingresa la altura del lote';
                         }
-                        final val = int.tryParse(v.trim());
+                        final val = leerNumeroColombia(v, decimales: 0);
                         if (val == null) return 'Ingresa un número válido';
                         if (val < 500 || val > 4000) {
-                          return 'La altura debe estar entre 500 y 4000 msnm';
+                          return 'La altura debe estar entre 500 y 4.000 msnm';
                         }
                         return null;
                       },

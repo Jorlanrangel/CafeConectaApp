@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
+import '../../core/formatos_colombia.dart';
 import '../../core/theme/app_theme.dart';
 
 // ─── Tarjeta de resumen rediseñada ───────────────────────────────────────────
@@ -243,11 +244,7 @@ class _HomeLineChartState extends State<HomeLineChart> {
     return (min * 0.7).clamp(0, double.infinity);
   }
 
-  String _fmt(double v) {
-    if (v >= 1000) return '${(v / 1000).toStringAsFixed(0)}k';
-    if (v == v.roundToDouble()) return v.toInt().toString();
-    return v.toStringAsFixed(1);
-  }
+  String _fmt(double v) => formatoNumero(v, decimales: 1);
 
   @override
   Widget build(BuildContext context) {
@@ -427,7 +424,7 @@ class _HomeLineChartState extends State<HomeLineChart> {
                   leftTitles: AxisTitles(
                     sideTitles: SideTitles(
                       showTitles: true,
-                      reservedSize: 36,
+                      reservedSize: 58,
                       interval: (_maxY - _minY) / 4,
                       getTitlesWidget:
                           (value, meta) => Padding(

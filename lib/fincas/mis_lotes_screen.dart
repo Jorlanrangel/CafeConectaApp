@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../core/formatos_colombia.dart';
 import '../../core/theme/app_theme.dart';
 import 'lote_model.dart';
 import 'lote_service.dart';
@@ -286,7 +287,7 @@ class _LoteCard extends StatelessWidget {
                 _InfoChip(
                     icon: Icons.terrain_outlined,
                     label: 'Altura',
-                    value: '${lote.altura.toInt()} msnm'),
+                    value: '${formatoNumero(lote.altura.toInt())} msnm'),
                 const SizedBox(width: 10),
                 _InfoChip(
                     icon: Icons.eco_outlined,

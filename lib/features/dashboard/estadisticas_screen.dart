@@ -1,1616 +1,588 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:fl_chart/fl_chart.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import '../../core/theme/app_theme.dart';
 
-// ── Modelos de datos internos ─────────────────────────────────────────────────
-
-class _Finca {
-  final String id, nombre;
-  _Finca({required this.id, required this.nombre});
-}
-
-class _StatData {
-  // Cosechas
-  double totalKilosSemana = 0;
-  Map<String, double> kilosPorLote = {};
-  Map<String, Map<int, double>> kilosPorLotePorDia = {}; // lote -> dia -> kilos
-  Map<int, double> kilosPorDia = {}; // 0=lun..6=dom
-  String loteMasProductivo = '-';
-  double kilosLoteMasProductivo = 0;
-  // Trabajadores
-  String trabajadorMasProductivo = '-';
-  double kilosTrabajadorTop = 0;
-  // Ventas
-  double totalVentasSemana = 0;
-  int numVentas = 0;
-  Map<String, double> ventasPorTipo = {};
-  Map<int, double> ventasPorDia = {};
-  double precioPromedio = 0;
-  // Mensajes IA
-  List<String> mensajes = [];
-}
-
-// ── Pantalla principal ────────────────────────────────────────────────────────
+import '../../core/formatos_colombia.dart';
+import '../../fincas/finca_model.dart';
+import '../Calendario de actividades/tarea.dart' show hoyBogota;
+import '../gastos/gasto_finca.dart';
+import '../gastos/gastos_finca_service.dart';
+import '../liquidacion/liquidacion.dart';
+import '../liquidacion/liquidacion_widgets.dart'
+    show
+        PanelLiquidacion,
+        TotalLiquidacion,
+        EstadoPanelLiquidacion,
+        fondoLiquidacion,
+        tintaLiquidacion,
+        tenueLiquidacion,
+        verdeLiquidacion,
+        claroLiquidacion;
+import '../liquidacion/liquidaciones_service.dart';
+import '../recoleccion/cosecha_model.dart';
+import '../recoleccion/recoleccion_service.dart';
+import '../ventas/ventas_model.dart';
+import '../ventas/ventas_service.dart';
+import 'graficas_finca.dart';
+import 'produccion_finca.dart';
 
 class EstadisticasScreen extends StatefulWidget {
-  const EstadisticasScreen({super.key});
+  const EstadisticasScreen({super.key, this.fincaInicialId});
+  final String? fincaInicialId;
 
   @override
   State<EstadisticasScreen> createState() => _EstadisticasScreenState();
 }
 
-class _EstadisticasScreenState extends State<EstadisticasScreen>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _animCtrl;
-  late Animation<double> _fadeAnim;
-
-  List<_Finca> _fincas = [];
-  _Finca? _fincaSel;
-  bool _loadingFincas = true;
-  bool _loadingData = false;
-
-  _StatData _data = _StatData();
-
-  // Rango de fechas - esta semana por defecto
-  late DateTime _desde;
-  late DateTime _hasta;
-
-  static final _db = FirebaseFirestore.instance;
-  static String get _uid => FirebaseAuth.instance.currentUser!.uid;
-
-  static const List<String> _dias = [
-    'Lun',
-    'Mar',
-    'Mié',
-    'Jue',
-    'Vie',
-    'Sáb',
-    'Dom',
-  ];
-
-  static const Map<String, Color> _coloresTipo = {
-    'Café Bueno': Color(0xFF2E7D32),
-    'Pasilla': Color(0xFF1565C0),
-    'Raspa': Color(0xFF6D4C41),
-  };
+class _EstadisticasScreenState extends State<EstadisticasScreen> {
+  late final _liquidaciones = LiquidacionesService.paraUsuarioActual();
+  late final _gastos = GastosFincaService.paraUsuarioActual();
+  late var _fincas = _liquidaciones?.fincas();
+  late String? _fincaId = widget.fincaInicialId;
+  PeriodoFinca _periodo = PeriodoFinca.historico;
+  int _revision = 0;
 
   @override
-  void initState() {
-    super.initState();
-    _animCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 600),
-    );
-    _fadeAnim = CurvedAnimation(parent: _animCtrl, curve: Curves.easeIn);
-    _initSemana();
-    _cargarFincas();
-  }
-
-  void _initSemana() {
-    final now = DateTime.now();
-    final lunes = now.subtract(Duration(days: now.weekday - 1));
-    _desde = DateTime(lunes.year, lunes.month, lunes.day);
-    _hasta = _desde.add(const Duration(days: 6, hours: 23, minutes: 59));
+  void didUpdateWidget(covariant EstadisticasScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.fincaInicialId != oldWidget.fincaInicialId) {
+      _fincaId = widget.fincaInicialId;
+    }
   }
 
   @override
-  void dispose() {
-    _animCtrl.dispose();
-    super.dispose();
-  }
-
-  // ── Carga de datos ────────────────────────────────────────────────────────
-
-  Future<void> _cargarFincas() async {
-    _db
-        .collection('usuarios')
-        .doc(_uid)
-        .collection('fincas')
-        .orderBy('nombre')
-        .snapshots()
-        .listen((snap) {
-          if (!mounted) return;
-          setState(() {
-            _fincas =
-                snap.docs
-                    .map((d) => _Finca(id: d.id, nombre: d['nombre'] ?? ''))
-                    .toList();
-            _loadingFincas = false;
-            if (_fincas.isNotEmpty && _fincaSel == null) {
-              _fincaSel = _fincas.first;
-              _cargarEstadisticas();
-            }
-          });
-        });
-  }
-
-  Future<void> _cargarEstadisticas() async {
-    if (_fincaSel == null) return;
-    setState(() => _loadingData = true);
-    _animCtrl.reset();
-
-    final data = _StatData();
-
-    try {
-      await Future.wait([_procesarCosechas(data), _procesarVentas(data)]);
-      _generarMensajes(data);
-    } catch (_) {}
-
-    if (mounted) {
-      setState(() {
-        _data = data;
-        _loadingData = false;
-      });
-      _animCtrl.forward();
-    }
-  }
-
-  Future<void> _procesarCosechas(_StatData data) async {
-    final snap =
-        await _db
-            .collection('usuarios')
-            .doc(_uid)
-            .collection('cosechas')
-            .where('fincaId', isEqualTo: _fincaSel!.id)
-            .get();
-
-    for (final doc in snap.docs) {
-      final d = doc.data();
-      final fecha = DateTime.tryParse(d['fecha'] ?? '');
-      if (fecha == null) continue;
-      if (fecha.isBefore(_desde) || fecha.isAfter(_hasta)) continue;
-
-      final kilos = (d['kilos'] ?? 0).toDouble();
-      final lote = d['loteNombre'] ?? 'Sin lote';
-      final trabajador = d['trabajadorNombre'] ?? '';
-      final dia = fecha.weekday - 1; // 0=lun
-
-      data.totalKilosSemana += kilos;
-      data.kilosPorLote[lote] = (data.kilosPorLote[lote] ?? 0) + kilos;
-      data.kilosPorDia[dia] = (data.kilosPorDia[dia] ?? 0) + kilos;
-
-      data.kilosPorLotePorDia.putIfAbsent(lote, () => {});
-      data.kilosPorLotePorDia[lote]![dia] =
-          (data.kilosPorLotePorDia[lote]![dia] ?? 0) + kilos;
-
-      // Top trabajador
-      if (kilos > data.kilosTrabajadorTop && trabajador.isNotEmpty) {
-        data.kilosTrabajadorTop = kilos;
-        data.trabajadorMasProductivo = trabajador;
-      }
-    }
-
-    // Lote más productivo
-    if (data.kilosPorLote.isNotEmpty) {
-      final top = data.kilosPorLote.entries.reduce(
-        (a, b) => a.value > b.value ? a : b,
-      );
-      data.loteMasProductivo = top.key;
-      data.kilosLoteMasProductivo = top.value;
-    }
-  }
-
-  Future<void> _procesarVentas(_StatData data) async {
-    final snap =
-        await _db
-            .collection('usuarios')
-            .doc(_uid)
-            .collection('ventas')
-            .where('fincaId', isEqualTo: _fincaSel!.id)
-            .get();
-
-    double sumPrecios = 0;
-    int countPrecios = 0;
-
-    for (final doc in snap.docs) {
-      final d = doc.data();
-      final fecha = DateTime.tryParse(d['fecha'] ?? '');
-      if (fecha == null) continue;
-      if (fecha.isBefore(_desde) || fecha.isAfter(_hasta)) continue;
-
-      final total = (d['totalPagar'] ?? 0).toDouble();
-      final dia = fecha.weekday - 1;
-
-      data.totalVentasSemana += total;
-      data.numVentas++;
-      data.ventasPorDia[dia] = (data.ventasPorDia[dia] ?? 0) + total;
-
-      // Items por tipo
-      final items = d['items'] as List<dynamic>? ?? [];
-      for (final item in items) {
-        final tipo = item['tipoCafe'] ?? '';
-        final subtotal = (item['subtotal'] ?? 0).toDouble();
-        final precio = (item['precioPorLata'] ?? 0).toDouble();
-        data.ventasPorTipo[tipo] = (data.ventasPorTipo[tipo] ?? 0) + subtotal;
-        if (precio > 0) {
-          sumPrecios += precio;
-          countPrecios++;
-        }
-      }
-    }
-
-    data.precioPromedio = countPrecios > 0 ? sumPrecios / countPrecios : 0;
-  }
-
-  void _generarMensajes(_StatData data) {
-    final msgs = <String>[];
-    if (data.loteMasProductivo != '-') {
-      msgs.add(
-        '🏆 El lote "${data.loteMasProductivo}" fue el más productivo '
-        'con ${data.kilosLoteMasProductivo.toStringAsFixed(1)} kg esta semana.',
-      );
-    }
-    if (data.totalVentasSemana > 0) {
-      msgs.add(
-        '💰 Las ventas totales de la semana suman '
-        '${_formatCOP(data.totalVentasSemana)}.',
-      );
-    }
-    if (data.ventasPorTipo.isNotEmpty) {
-      final topTipo = data.ventasPorTipo.entries.reduce(
-        (a, b) => a.value > b.value ? a : b,
-      );
-      final total = data.ventasPorTipo.values.fold(0.0, (s, v) => s + v);
-      final pct =
-          total > 0 ? (topTipo.value / total * 100).toStringAsFixed(0) : '0';
-      msgs.add('☕ El ${topTipo.key} representa el $pct% de las ventas.');
-    }
-    if (data.trabajadorMasProductivo != '-') {
-      msgs.add(
-        '👷 ${data.trabajadorMasProductivo} fue el trabajador más '
-        'productivo con ${data.kilosTrabajadorTop.toStringAsFixed(1)} kg.',
-      );
-    }
-    if (msgs.isEmpty) {
-      msgs.add(
-        '📊 No hay suficientes datos para esta semana. '
-        'Registra cosechas y ventas para ver estadísticas.',
-      );
-    }
-    data.mensajes = msgs;
-  }
-
-  // ── Selector de fechas ────────────────────────────────────────────────────
-
-  Future<void> _seleccionarRango() async {
-    final rango = await showDateRangePicker(
-      context: context,
-      firstDate: DateTime(2020),
-      lastDate: DateTime.now(),
-      initialDateRange: DateTimeRange(start: _desde, end: _hasta),
-      builder:
-          (ctx, child) => Theme(
-            data: Theme.of(ctx).copyWith(
-              colorScheme: const ColorScheme.light(
-                primary: AppColors.primary,
-                onPrimary: Colors.white,
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: fondoLiquidacion,
+    appBar: AppBar(
+      title: const Text('Estadísticas de finca'),
+      backgroundColor: fondoLiquidacion,
+      foregroundColor: tintaLiquidacion,
+    ),
+    body: SafeArea(
+      child: StreamBuilder<List<FincaModel>>(
+        stream: _fincas,
+        builder: (context, estado) {
+          final liquidaciones = _liquidaciones;
+          final gastos = _gastos;
+          if (liquidaciones == null || gastos == null) {
+            return _mensaje(
+              const EstadoPanelLiquidacion(
+                texto: 'Inicia sesión para ver las estadísticas.',
               ),
-            ),
-            child: child!,
-          ),
-    );
-    if (rango != null && mounted) {
-      setState(() {
-        _desde = rango.start;
-        _hasta = DateTime(
-          rango.end.year,
-          rango.end.month,
-          rango.end.day,
-          23,
-          59,
-          59,
-        );
-      });
-      _cargarEstadisticas();
-    }
-  }
-
-  // ── BUILD ─────────────────────────────────────────────────────────────────
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFFF2F4F3),
-      body:
-          _loadingFincas
-              ? const Center(
-                child: CircularProgressIndicator(color: AppColors.primary),
-              )
-              : _fincas.isEmpty
-              ? _buildSinFincas()
-              : CustomScrollView(
-                slivers: [
-                  _buildAppBar(),
-                  SliverToBoxAdapter(
-                    child:
-                        _loadingData
-                            ? const Padding(
-                              padding: EdgeInsets.only(top: 80),
-                              child: Center(
-                                child: CircularProgressIndicator(
-                                  color: AppColors.primary,
-                                ),
-                              ),
-                            )
-                            : FadeTransition(
-                              opacity: _fadeAnim,
-                              child: Padding(
-                                padding: const EdgeInsets.fromLTRB(
-                                  16,
-                                  0,
-                                  16,
-                                  30,
-                                ),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const SizedBox(height: 16),
-                                    _buildMensajesIA(),
-                                    const SizedBox(height: 20),
-                                    _buildIndicadoresPrincipales(),
-                                    const SizedBox(height: 20),
-                                    _buildResumenCards(),
-                                    const SizedBox(height: 20),
-                                    _buildSectionTitle(
-                                      'Ventas por tipo de café',
-                                      Icons.pie_chart_outline,
-                                    ),
-                                    const SizedBox(height: 12),
-                                    _buildPieChart(),
-                                    const SizedBox(height: 20),
-                                    _buildSectionTitle(
-                                      'Ventas totales semanales',
-                                      Icons.show_chart,
-                                    ),
-                                    const SizedBox(height: 12),
-                                    _buildVentasLineChart(),
-                                    const SizedBox(height: 20),
-                                    _buildSectionTitle(
-                                      'Recolección semanal por lote',
-                                      Icons.grass_outlined,
-                                    ),
-                                    const SizedBox(height: 12),
-                                    _buildRecoleccionLineChart(),
-                                  ],
-                                ),
-                              ),
-                            ),
-                  ),
-                ],
+            );
+          }
+          if (estado.hasError) {
+            return _mensaje(
+              EstadoPanelLiquidacion(
+                texto: 'No se pudieron cargar las fincas.',
+                reintentar:
+                    () => setState(() => _fincas = liquidaciones.fincas()),
               ),
-    );
-  }
-
-  // ── AppBar ────────────────────────────────────────────────────────────────
-
-  SliverAppBar _buildAppBar() {
-    return SliverAppBar(
-      backgroundColor: Colors.white,
-      elevation: 0,
-      pinned: true,
-      automaticallyImplyLeading: false,
-      expandedHeight: 160,
-      flexibleSpace: FlexibleSpaceBar(
-        background: Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              colors: [Color(0xFF1B5E20), Color(0xFF2E7D32)],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
-          ),
-          padding: const EdgeInsets.fromLTRB(20, 50, 20, 16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisAlignment: MainAxisAlignment.end,
-            children: [
-              const Text(
-                'Estadísticas',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 24,
-                  fontWeight: FontWeight.w800,
-                ),
+            );
+          }
+          if (!estado.hasData) {
+            return _mensaje(
+              const EstadoPanelLiquidacion(
+                texto: 'Cargando fincas…',
+                cargando: true,
               ),
-              const Text(
-                'Resumen general de producción y ventas',
-                style: TextStyle(color: Colors.white70, fontSize: 12),
+            );
+          }
+          final fincas =
+              estado.data!.where((finca) => finca.id != null).toList();
+          if (fincas.isEmpty) {
+            return _mensaje(
+              const EstadoPanelLiquidacion(
+                texto: 'Registra una finca para ver su producción.',
               ),
-              const SizedBox(height: 12),
-              Row(
+            );
+          }
+          final finca =
+              fincas.where((finca) => finca.id == _fincaId).firstOrNull ??
+              fincas.first;
+          return Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 940),
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
                 children: [
-                  // Selector de finca
-                  Expanded(
-                    child:
-                        _fincas.length == 1
-                            ? Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.white.withOpacity(0.2),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Text(
-                                _fincaSel?.nombre ?? '',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 13,
+                  PanelLiquidacion(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        DropdownButtonFormField<String>(
+                          key: ValueKey(finca.id),
+                          value: finca.id,
+                          isExpanded: true,
+                          decoration: const InputDecoration(
+                            labelText: 'Finca',
+                            prefixIcon: Icon(Icons.landscape_outlined),
+                          ),
+                          items: [
+                            for (final item in fincas)
+                              DropdownMenuItem(
+                                value: item.id,
+                                child: Text(
+                                  item.nombre,
+                                  overflow: TextOverflow.ellipsis,
                                 ),
                               ),
-                            )
-                            : Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.white.withOpacity(0.2),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: DropdownButtonHideUnderline(
-                                child: DropdownButton<_Finca>(
-                                  value: _fincaSel,
-                                  isExpanded: true,
-                                  dropdownColor: const Color(0xFF2E7D32),
-                                  icon: const Icon(
-                                    Icons.keyboard_arrow_down_rounded,
-                                    color: Colors.white70,
-                                    size: 18,
-                                  ),
-                                  items:
-                                      _fincas
-                                          .map(
-                                            (f) => DropdownMenuItem(
-                                              value: f,
-                                              child: Text(
-                                                f.nombre,
-                                                style: const TextStyle(
-                                                  color: Colors.white,
-                                                  fontSize: 13,
-                                                  fontWeight: FontWeight.w600,
-                                                ),
-                                              ),
-                                            ),
-                                          )
-                                          .toList(),
-                                  onChanged: (f) {
-                                    setState(() => _fincaSel = f);
-                                    _cargarEstadisticas();
-                                  },
-                                ),
-                              ),
-                            ),
-                  ),
-                  const SizedBox(width: 8),
-                  // Botón rango fechas
-                  GestureDetector(
-                    onTap: _seleccionarRango,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 7,
-                      ),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.2),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(
-                            Icons.date_range_outlined,
-                            color: Colors.white,
-                            size: 15,
-                          ),
-                          const SizedBox(width: 5),
-                          Text(
-                            '${_desde.day}/${_desde.month} - '
-                            '${_hasta.day}/${_hasta.month}',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  // ── Mensajes IA ────────────────────────────────────────────────────────────
-
-  Widget _buildMensajesIA() {
-    if (_data.mensajes.isEmpty) return const SizedBox();
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(6),
-              decoration: BoxDecoration(
-                color: AppColors.primary.withOpacity(0.1),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Icon(
-                Icons.lightbulb_outline,
-                color: AppColors.primary,
-                size: 16,
-              ),
-            ),
-            const SizedBox(width: 8),
-            const Text(
-              'Inteligencia de datos',
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.bold,
-                color: AppColors.primary,
-              ),
-            ),
-            const Spacer(),
-            Text(
-              'Desliza para descartar',
-              style: TextStyle(
-                fontSize: 10,
-                color: AppColors.textLight.withOpacity(0.7),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        _SwipeCards(mensajes: _data.mensajes),
-      ],
-    );
-  }
-  // ── Indicadores principales ───────────────────────────────────────────────
-
-  Widget _buildIndicadoresPrincipales() {
-    return Row(
-      children: [
-        Expanded(
-          child: _TopCard(
-            icon: Icons.emoji_events_outlined,
-            iconColor: const Color(0xFFF57F17),
-            iconBg: const Color(0xFFFFF8E1),
-            titulo: 'Lote top',
-            valor: _data.loteMasProductivo,
-            subtitulo:
-                _data.kilosLoteMasProductivo > 0
-                    ? '${_data.kilosLoteMasProductivo.toStringAsFixed(1)} kg'
-                    : 'Sin datos',
-          ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: _TopCard(
-            icon: Icons.star_outline_rounded,
-            iconColor: const Color(0xFF1565C0),
-            iconBg: const Color(0xFFE3F2FD),
-            titulo: 'Trabajador top',
-            valor: _data.trabajadorMasProductivo,
-            subtitulo:
-                _data.kilosTrabajadorTop > 0
-                    ? '${_data.kilosTrabajadorTop.toStringAsFixed(1)} kg'
-                    : 'Sin datos',
-          ),
-        ),
-      ],
-    );
-  }
-
-  // ── Resumen cards ─────────────────────────────────────────────────────────
-
-  Widget _buildResumenCards() {
-    return GridView.count(
-      crossAxisCount: 2,
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      crossAxisSpacing: 12,
-      mainAxisSpacing: 12,
-      childAspectRatio: 1.6,
-      children: [
-        _ResumenCard(
-          icon: Icons.scale_outlined,
-          titulo: 'Recolección semana',
-          valor: '${_data.totalKilosSemana.toStringAsFixed(1)} kg',
-          color: AppColors.primary,
-          bg: const Color(0xFFE8F5E9),
-        ),
-        _ResumenCard(
-          icon: Icons.attach_money_outlined,
-          titulo: 'Ventas semana',
-          valor: _formatCOP(_data.totalVentasSemana),
-          color: AppColors.secondary,
-          bg: const Color(0xFFFFEBEE),
-        ),
-        _ResumenCard(
-          icon: Icons.coffee_outlined,
-          titulo: 'Precio promedio',
-          valor:
-              _data.precioPromedio > 0
-                  ? '${_formatCOP(_data.precioPromedio)}/lata'
-                  : 'Sin datos',
-          color: const Color(0xFF6D4C41),
-          bg: const Color(0xFFEFEBE9),
-        ),
-        _ResumenCard(
-          icon: Icons.receipt_outlined,
-          titulo: 'Núm. de ventas',
-          valor: '${_data.numVentas}',
-          color: const Color(0xFF1565C0),
-          bg: const Color(0xFFE3F2FD),
-        ),
-      ],
-    );
-  }
-
-  // ── Gráfica de torta: Ventas por tipo ────────────────────────────────────
-
-  Widget _buildPieChart() {
-    final tipos = _data.ventasPorTipo;
-    if (tipos.isEmpty) return _buildEmpty('Sin ventas registradas');
-
-    final total = tipos.values.fold(0.0, (s, v) => s + v);
-    final sections =
-        tipos.entries.map((e) {
-          final pct = total > 0 ? e.value / total * 100 : 0.0;
-          final color = _coloresTipo[e.key] ?? AppColors.primary;
-          return PieChartSectionData(
-            value: e.value,
-            color: color,
-            title: '${pct.toStringAsFixed(0)}%',
-            radius: 70,
-            titleStyle: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.bold,
-              color: Colors.white,
-            ),
-            badgeWidget: pct < 8 ? null : null,
-          );
-        }).toList();
-
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: _cardDeco(),
-      child: Column(
-        children: [
-          SizedBox(
-            height: 200,
-            child: PieChart(
-              PieChartData(
-                sections: sections,
-                centerSpaceRadius: 44,
-                sectionsSpace: 3,
-                pieTouchData: PieTouchData(enabled: true),
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-          // Leyenda
-          Wrap(
-            spacing: 16,
-            runSpacing: 8,
-            children:
-                tipos.entries.map((e) {
-                  final color = _coloresTipo[e.key] ?? AppColors.primary;
-                  final pct =
-                      total > 0
-                          ? (e.value / total * 100).toStringAsFixed(1)
-                          : '0';
-                  return Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 10,
-                        height: 10,
-                        decoration: BoxDecoration(
-                          color: color,
-                          shape: BoxShape.circle,
+                          ],
+                          onChanged:
+                              (valor) => setState(() => _fincaId = valor),
                         ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '${e.key} ($pct%)',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: AppColors.text,
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          children: [
+                            for (final periodo in PeriodoFinca.values)
+                              ChoiceChip(
+                                label: Text(periodo.etiqueta),
+                                selected: _periodo == periodo,
+                                onSelected:
+                                    (_) => setState(() => _periodo = periodo),
+                              ),
+                          ],
                         ),
-                      ),
-                    ],
-                  );
-                }).toList(),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // ── Gráfica de línea: Ventas semanales ───────────────────────────────────
-
-  Widget _buildVentasLineChart() {
-    final ventas = _data.ventasPorDia;
-    final maxVal =
-        ventas.values.isEmpty
-            ? 1000.0
-            : ventas.values.reduce((a, b) => a > b ? a : b) * 1.3;
-
-    final spots = List.generate(7, (i) => FlSpot(i.toDouble(), ventas[i] ?? 0));
-
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 18, 16, 12),
-      decoration: _cardDeco(shadowColor: AppColors.secondary),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text(
-                'Ingresos diarios (COP)',
-                style: TextStyle(fontSize: 12, color: AppColors.textLight),
-              ),
-              Text(
-                _formatCOP(_data.totalVentasSemana),
-                style: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.w800,
-                  color: AppColors.secondary,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          SizedBox(
-            height: 160,
-            child: LineChart(
-              LineChartData(
-                minY: 0,
-                maxY: maxVal,
-                gridData: FlGridData(
-                  show: true,
-                  drawVerticalLine: false,
-                  getDrawingHorizontalLine:
-                      (v) => FlLine(
-                        color: Colors.grey.withOpacity(0.1),
-                        strokeWidth: 1,
-                      ),
-                ),
-                titlesData: FlTitlesData(
-                  leftTitles: AxisTitles(
-                    sideTitles: SideTitles(
-                      showTitles: true,
-                      reservedSize: 44,
-                      getTitlesWidget:
-                          (v, _) => Text(
-                            v >= 1000000
-                                ? '${(v / 1000000).toStringAsFixed(1)}M'
-                                : v >= 1000
-                                ? '${(v / 1000).toStringAsFixed(0)}k'
-                                : v.toStringAsFixed(0),
-                            style: const TextStyle(
-                              fontSize: 9,
-                              color: AppColors.textLight,
-                            ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  _DatosFinca(
+                    key: ValueKey((finca.id, _revision)),
+                    fincaId: finca.id!,
+                    servicioLiquidaciones: liquidaciones,
+                    servicioGastos: gastos,
+                    reintentar: () => setState(() => _revision++),
+                    construir:
+                        (datos) => PanelProduccionFinca(
+                          resumen: ResumenProduccionFinca(
+                            datos,
+                            _periodo,
+                            hoyBogota(),
                           ),
-                    ),
-                  ),
-                  rightTitles: const AxisTitles(
-                    sideTitles: SideTitles(showTitles: false),
-                  ),
-                  topTitles: const AxisTitles(
-                    sideTitles: SideTitles(showTitles: false),
-                  ),
-                  bottomTitles: AxisTitles(
-                    sideTitles: SideTitles(
-                      showTitles: true,
-                      reservedSize: 26,
-                      getTitlesWidget: (v, _) {
-                        final i = v.toInt();
-                        if (i < 0 || i >= 7) return const SizedBox();
-                        return Padding(
-                          padding: const EdgeInsets.only(top: 6),
-                          child: Text(
-                            _dias[i],
-                            style: const TextStyle(
-                              fontSize: 10,
-                              color: AppColors.textLight,
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ),
-                borderData: FlBorderData(show: false),
-                lineBarsData: [
-                  LineChartBarData(
-                    spots: spots,
-                    isCurved: true,
-                    curveSmoothness: 0.35,
-                    color: AppColors.secondary,
-                    barWidth: 3,
-                    isStrokeCapRound: true,
-                    dotData: FlDotData(
-                      show: true,
-                      getDotPainter:
-                          (s, _, __, ___) => FlDotCirclePainter(
-                            radius: 4,
-                            color: AppColors.secondary,
-                            strokeWidth: 2,
-                            strokeColor: Colors.white,
-                          ),
-                    ),
-                    belowBarData: BarAreaData(
-                      show: true,
-                      gradient: LinearGradient(
-                        colors: [
-                          AppColors.secondary.withOpacity(0.18),
-                          AppColors.secondary.withOpacity(0.01),
-                        ],
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                      ),
-                    ),
+                        ),
                   ),
                 ],
               ),
             ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // ── Gráfica de líneas múltiple: Recolección por lote ────────────────────
-
-  Widget _buildRecoleccionLineChart() {
-    final lotes = _data.kilosPorLotePorDia;
-    if (lotes.isEmpty) return _buildEmpty('Sin recolecciones registradas');
-
-    // Colores para cada lote
-    final coloresLote = [
-      AppColors.primary,
-      const Color(0xFF1565C0),
-      const Color(0xFFF57F17),
-      const Color(0xFF6D4C41),
-      const Color(0xFF6A1B9A),
-      const Color(0xFF00838F),
-    ];
-
-    final loteKeys = lotes.keys.toList();
-    double maxY = 10;
-    for (final lote in lotes.values) {
-      for (final v in lote.values) {
-        if (v > maxY) maxY = v;
-      }
-    }
-    maxY *= 1.3;
-
-    final barras =
-        loteKeys.asMap().entries.map((entry) {
-          final idx = entry.key;
-          final lote = entry.value;
-          final color = coloresLote[idx % coloresLote.length];
-          final spots = List.generate(
-            7,
-            (i) => FlSpot(i.toDouble(), lotes[lote]?[i] ?? 0),
           );
-          return LineChartBarData(
-            spots: spots,
-            isCurved: true,
-            curveSmoothness: 0.3,
-            color: color,
-            barWidth: 2.5,
-            isStrokeCapRound: true,
-            dotData: FlDotData(
-              show: true,
-              getDotPainter:
-                  (s, _, __, ___) => FlDotCirclePainter(
-                    radius: 3.5,
-                    color: color,
-                    strokeWidth: 1.5,
-                    strokeColor: Colors.white,
-                  ),
-            ),
-            belowBarData: BarAreaData(
-              show: true,
-              color: color.withOpacity(0.05),
-            ),
-          );
-        }).toList();
-
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 18, 16, 12),
-      decoration: _cardDeco(),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Total: ${_data.totalKilosSemana.toStringAsFixed(1)} kg',
-            style: const TextStyle(
-              fontSize: 20,
-              fontWeight: FontWeight.w800,
-              color: AppColors.primary,
-            ),
-          ),
-          const SizedBox(height: 18),
-          SizedBox(
-            height: 170,
-            child: LineChart(
-              LineChartData(
-                minY: 0,
-                maxY: maxY,
-                gridData: FlGridData(
-                  show: true,
-                  drawVerticalLine: false,
-                  getDrawingHorizontalLine:
-                      (v) => FlLine(
-                        color: Colors.grey.withOpacity(0.1),
-                        strokeWidth: 1,
-                      ),
-                ),
-                titlesData: FlTitlesData(
-                  leftTitles: AxisTitles(
-                    sideTitles: SideTitles(
-                      showTitles: true,
-                      reservedSize: 36,
-                      getTitlesWidget:
-                          (v, _) => Text(
-                            v >= 1000
-                                ? '${(v / 1000).toStringAsFixed(1)}k'
-                                : v.toStringAsFixed(0),
-                            style: const TextStyle(
-                              fontSize: 9,
-                              color: AppColors.textLight,
-                            ),
-                          ),
-                    ),
-                  ),
-                  rightTitles: const AxisTitles(
-                    sideTitles: SideTitles(showTitles: false),
-                  ),
-                  topTitles: const AxisTitles(
-                    sideTitles: SideTitles(showTitles: false),
-                  ),
-                  bottomTitles: AxisTitles(
-                    sideTitles: SideTitles(
-                      showTitles: true,
-                      reservedSize: 26,
-                      getTitlesWidget: (v, _) {
-                        final i = v.toInt();
-                        if (i < 0 || i >= 7) return const SizedBox();
-                        return Padding(
-                          padding: const EdgeInsets.only(top: 6),
-                          child: Text(
-                            _dias[i],
-                            style: const TextStyle(
-                              fontSize: 10,
-                              color: AppColors.textLight,
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ),
-                borderData: FlBorderData(show: false),
-                lineBarsData: barras,
-              ),
-            ),
-          ),
-          const SizedBox(height: 14),
-          // Leyenda de lotes
-          Wrap(
-            spacing: 12,
-            runSpacing: 8,
-            children:
-                loteKeys.asMap().entries.map((e) {
-                  final color = coloresLote[e.key % coloresLote.length];
-                  final kg = _data.kilosPorLote[e.value] ?? 0;
-                  return Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 12,
-                        height: 3,
-                        decoration: BoxDecoration(
-                          color: color,
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '${e.value} (${kg.toStringAsFixed(1)} kg)',
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: AppColors.text,
-                        ),
-                      ),
-                    ],
-                  );
-                }).toList(),
-          ),
-        ],
+        },
       ),
-    );
-  }
-
-  // ── Helpers ───────────────────────────────────────────────────────────────
-
-  Widget _buildSectionTitle(String title, IconData icon) {
-    return Row(
-      children: [
-        Container(
-          padding: const EdgeInsets.all(6),
-          decoration: BoxDecoration(
-            color: AppColors.primary.withOpacity(0.1),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Icon(icon, color: AppColors.primary, size: 16),
-        ),
-        const SizedBox(width: 10),
-        Text(
-          title,
-          style: const TextStyle(
-            fontSize: 15,
-            fontWeight: FontWeight.bold,
-            color: AppColors.text,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildEmpty(String msg) {
-    return Container(
-      padding: const EdgeInsets.all(32),
-      decoration: _cardDeco(),
-      child: Center(
-        child: Column(
-          children: [
-            Icon(
-              Icons.bar_chart_outlined,
-              size: 48,
-              color: AppColors.primary.withOpacity(0.2),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              msg,
-              style: const TextStyle(color: AppColors.textLight, fontSize: 13),
-              textAlign: TextAlign.center,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSinFincas() {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(
-            Icons.landscape_outlined,
-            size: 72,
-            color: AppColors.primary.withOpacity(0.3),
-          ),
-          const SizedBox(height: 16),
-          const Text(
-            'No tienes fincas registradas',
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
-              color: AppColors.text,
-            ),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Registra una finca para ver estadísticas',
-            style: TextStyle(fontSize: 13, color: AppColors.textLight),
-          ),
-        ],
-      ),
-    );
-  }
-
-  BoxDecoration _cardDeco({Color? shadowColor}) => BoxDecoration(
-    color: Colors.white,
-    borderRadius: BorderRadius.circular(20),
-    boxShadow: [
-      BoxShadow(
-        color: (shadowColor ?? Colors.black).withOpacity(0.06),
-        blurRadius: 14,
-        offset: const Offset(0, 4),
-      ),
-    ],
+    ),
   );
 }
 
-// ── Widgets reutilizables ─────────────────────────────────────────────────────
+Widget _mensaje(Widget contenido) =>
+    Padding(padding: const EdgeInsets.all(16), child: contenido);
 
-class _TopCard extends StatelessWidget {
-  final IconData icon;
-  final Color iconColor, iconBg;
-  final String titulo, valor, subtitulo;
-
-  const _TopCard({
-    required this.icon,
-    required this.iconColor,
-    required this.iconBg,
-    required this.titulo,
-    required this.valor,
-    required this.subtitulo,
+class _DatosFinca extends StatefulWidget {
+  const _DatosFinca({
+    super.key,
+    required this.fincaId,
+    required this.servicioLiquidaciones,
+    required this.servicioGastos,
+    required this.reintentar,
+    required this.construir,
   });
 
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(18),
-        boxShadow: [
-          BoxShadow(
-            color: iconColor.withOpacity(0.12),
-            blurRadius: 14,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: iconBg,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Icon(icon, color: iconColor, size: 22),
-          ),
-          const SizedBox(height: 10),
-          Text(
-            titulo,
-            style: const TextStyle(
-              fontSize: 10,
-              color: AppColors.textLight,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-          const SizedBox(height: 3),
-          Text(
-            valor,
-            style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w800,
-              color: iconColor,
-            ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          const SizedBox(height: 2),
-          Text(
-            subtitulo,
-            style: const TextStyle(fontSize: 11, color: AppColors.textLight),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ResumenCard extends StatelessWidget {
-  final IconData icon;
-  final String titulo, valor;
-  final Color color, bg;
-
-  const _ResumenCard({
-    required this.icon,
-    required this.titulo,
-    required this.valor,
-    required this.color,
-    required this.bg,
-  });
+  final String fincaId;
+  final LiquidacionesService servicioLiquidaciones;
+  final GastosFincaService servicioGastos;
+  final VoidCallback reintentar;
+  final Widget Function(DatosProduccionFinca) construir;
 
   @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        boxShadow: [
-          BoxShadow(
-            color: color.withOpacity(0.08),
-            blurRadius: 10,
-            offset: const Offset(0, 3),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Container(
-            width: 36,
-            height: 36,
-            decoration: BoxDecoration(
-              color: bg,
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(icon, color: color, size: 20),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            valor,
-            style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w800,
-              color: color,
-            ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          Text(
-            titulo,
-            style: const TextStyle(fontSize: 10, color: AppColors.textLight),
-          ),
-        ],
-      ),
-    );
-  }
+  State<_DatosFinca> createState() => _DatosFincaState();
 }
 
-String _formatCOP(double v) {
-  if (v == 0) return '\$0';
-  final str = v.toStringAsFixed(0);
-  final buf = StringBuffer('\$');
-  int c = 0;
-  for (int i = str.length - 1; i >= 0; i--) {
-    if (c > 0 && c % 3 == 0) buf.write('.');
-    buf.write(str[i]);
-    c++;
-  }
-  return buf.toString().split('').reversed.join('');
-}
-
-class _SwipeCards extends StatefulWidget {
-  final List<String> mensajes;
-  const _SwipeCards({required this.mensajes});
-
-  @override
-  State<_SwipeCards> createState() => _SwipeCardsState();
-}
-
-class _SwipeCardsState extends State<_SwipeCards>
-    with TickerProviderStateMixin {
-  late List<String> _cards;
-  late AnimationController _swipeCtrl;
-  late Animation<Offset> _swipeAnim;
-  late Animation<double> _fadeAnim;
-  Offset _dragOffset = Offset.zero;
-  bool _swiping = false;
-
-  final _iconos = [
-    Icons.emoji_events_outlined,
-    Icons.attach_money_outlined,
-    Icons.coffee_outlined,
-    Icons.person_outline,
-    Icons.bar_chart_outlined,
-  ];
-
-  final _colores = [
-    const Color(0xFFF57F17),
-    AppColors.secondary,
-    const Color(0xFF6D4C41),
-    const Color(0xFF1565C0),
-    AppColors.primary,
-  ];
-
-  final _bgs = [
-    const Color(0xFFFFF8E1),
-    const Color(0xFFFFEBEE),
-    const Color(0xFFEFEBE9),
-    const Color(0xFFE3F2FD),
-    const Color(0xFFE8F5E9),
-  ];
+class _DatosFincaState extends State<_DatosFinca> {
+  final _suscripciones = <StreamSubscription<dynamic>>[];
+  List<CosechaModel>? _cosechas;
+  List<Liquidacion>? _liquidaciones;
+  List<VentaModel>? _ventas;
+  ({List<GastoFinca> gastos, int incompletos})? _gastos;
+  DatosProduccionFinca? _datos;
+  Timer? _agruparCambios;
+  String? _fuenteConError;
 
   @override
   void initState() {
     super.initState();
-    _cards = List.from(widget.mensajes);
-    _swipeCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 300),
+    final id = widget.fincaId;
+    _observar(
+      RecoleccionService.obtenerCosechasPorFinca(id),
+      'las recolecciones',
+      (datos) => _cosechas = datos,
     );
-    _swipeAnim = Tween<Offset>(
-      begin: Offset.zero,
-      end: Offset.zero,
-    ).animate(_swipeCtrl);
-    _fadeAnim = Tween<double>(
-      begin: 1,
-      end: 0,
-    ).animate(CurvedAnimation(parent: _swipeCtrl, curve: Curves.easeIn));
+    _observar(
+      widget.servicioLiquidaciones.historial(fincaId: id),
+      'las liquidaciones',
+      (datos) => _liquidaciones = datos,
+    );
+    _observar(
+      VentaService.obtenerVentasPorFinca(id),
+      'las ventas',
+      (datos) => _ventas = datos,
+    );
+    _observar(
+      widget.servicioGastos.observar(id),
+      'los gastos',
+      (datos) => _gastos = datos,
+    );
   }
 
-  @override
-  void dispose() {
-    _swipeCtrl.dispose();
-    super.dispose();
-  }
-
-  void _onDragUpdate(DragUpdateDetails d) {
-    if (_swiping) return;
-    setState(() => _dragOffset += Offset(d.delta.dx, d.delta.dy * 0.3));
-  }
-
-  void _onDragEnd(DragEndDetails d) async {
-    if (_swiping || _cards.isEmpty) return;
-    final vx = d.velocity.pixelsPerSecond.dx;
-    final shouldDismiss = _dragOffset.dx.abs() > 80 || vx.abs() > 400;
-
-    if (shouldDismiss) {
-      _swiping = true;
-      final dir = (_dragOffset.dx > 0 || vx > 0) ? 1.0 : -1.0;
-      _swipeAnim = Tween<Offset>(
-        begin: _dragOffset,
-        end: Offset(dir * 400, _dragOffset.dy),
-      ).animate(CurvedAnimation(parent: _swipeCtrl, curve: Curves.easeOut));
-
-      await _swipeCtrl.forward();
-      if (mounted) {
-        setState(() {
-          _cards.removeAt(0);
-          _dragOffset = Offset.zero;
-          _swiping = false;
-        });
-        _swipeCtrl.reset();
-      }
-    } else {
-      // Volver al centro
-      _swipeAnim = Tween<Offset>(
-        begin: _dragOffset,
-        end: Offset.zero,
-      ).animate(CurvedAnimation(parent: _swipeCtrl, curve: Curves.elasticOut));
-      await _swipeCtrl.forward();
-      if (mounted) {
-        setState(() => _dragOffset = Offset.zero);
-        _swipeCtrl.reset();
-      }
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (_cards.isEmpty) {
-      return Container(
-        height: 120,
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-            color: AppColors.primary.withOpacity(0.15),
-            width: 1.5,
-          ),
-        ),
-        child: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                Icons.check_circle_outline,
-                color: AppColors.primary.withOpacity(0.4),
-                size: 32,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '¡Revisaste todos los insights!',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: AppColors.textLight.withOpacity(0.7),
-                ),
-              ),
-              TextButton(
-                onPressed:
-                    () => setState(() => _cards = List.from(widget.mensajes)),
-                child: const Text(
-                  'Ver de nuevo',
-                  style: TextStyle(fontSize: 12, color: AppColors.primary),
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return SizedBox(
-      height: 140,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          // Cartas de fondo (máx 3)
-          for (int i = _cards.length - 1; i >= 1; i--) ...[
-            if (i <= 3)
-              _buildCard(
-                i,
-                offset: Offset(0, (i * -6).toDouble()),
-                scale: 1.0 - (i * 0.04),
-                isDraggable: false,
-              ),
-          ],
-
-          // Carta del frente (draggable)
-          AnimatedBuilder(
-            animation: _swipeCtrl,
-            builder: (_, __) {
-              final offset = _swiping ? _swipeAnim.value : _dragOffset;
-              final angle = offset.dx / 600;
-              final opacity =
-                  _swiping
-                      ? _fadeAnim.value
-                      : 1.0 - (_dragOffset.dx.abs() / 300).clamp(0.0, 0.5);
-
-              return Transform.translate(
-                offset: offset,
-                child: Transform.rotate(
-                  angle: angle,
-                  child: Opacity(
-                    opacity: opacity.clamp(0.0, 1.0),
-                    child: GestureDetector(
-                      onPanUpdate: _onDragUpdate,
-                      onPanEnd: _onDragEnd,
-                      child: _buildCard(
-                        0,
-                        offset: Offset.zero,
-                        scale: 1.0,
-                        isDraggable: true,
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
-
-          // Indicador de dirección al arrastrar
-          if (_dragOffset.dx.abs() > 40 && !_swiping)
-            Positioned(
-              top: 16,
-              left: _dragOffset.dx > 0 ? null : 16,
-              right: _dragOffset.dx > 0 ? 16 : null,
-              child: AnimatedOpacity(
-                opacity: (_dragOffset.dx.abs() / 100).clamp(0.0, 1.0),
-                duration: const Duration(milliseconds: 100),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color:
-                        _dragOffset.dx > 0
-                            ? AppColors.primary
-                            : AppColors.secondary,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    _dragOffset.dx > 0 ? '✓ OK' : '✕ Skip',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 11,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-        ],
+  void _observar<T>(Stream<T> stream, String nombre, ValueChanged<T> recibir) {
+    _suscripciones.add(
+      stream.listen(
+        (datos) {
+          recibir(datos);
+          // La liquidación mueve los registros entre dos colecciones.
+          _agruparCambios?.cancel();
+          _agruparCambios = Timer(
+            const Duration(milliseconds: 120),
+            _actualizar,
+          );
+        },
+        onError: (Object error) {
+          if (mounted) setState(() => _fuenteConError = nombre);
+        },
       ),
     );
   }
 
-  Widget _buildCard(
-    int idx, {
-    required Offset offset,
-    required double scale,
-    required bool isDraggable,
-  }) {
-    if (idx >= _cards.length) return const SizedBox();
-    final color = _colores[idx % _colores.length];
-    final bg = _bgs[idx % _bgs.length];
-    final icon = _iconos[idx % _iconos.length];
-
-    return Transform.translate(
-      offset: offset,
-      child: Transform.scale(
-        scale: scale,
-        child: Container(
-          width: double.infinity,
-          height: 130,
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(20),
-            boxShadow: [
-              BoxShadow(
-                color: color.withOpacity(isDraggable ? 0.2 : 0.08),
-                blurRadius: isDraggable ? 16 : 8,
-                offset: const Offset(0, 4),
-              ),
-            ],
-            border: Border.all(color: color.withOpacity(0.2), width: 1.5),
+  void _actualizar() {
+    final cosechas = _cosechas;
+    final liquidaciones = _liquidaciones;
+    final ventas = _ventas;
+    final gastos = _gastos;
+    if (!mounted ||
+        cosechas == null ||
+        liquidaciones == null ||
+        ventas == null ||
+        gastos == null) {
+      return;
+    }
+    setState(
+      () =>
+          _datos = DatosProduccionFinca(
+            pendientes: cosechas,
+            liquidaciones: liquidaciones,
+            ventas: ventas,
+            gastos: gastos.gastos,
+            gastosInvalidos: gastos.incompletos,
           ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: bg,
-                  borderRadius: BorderRadius.circular(14),
+    );
+  }
+
+  @override
+  void dispose() {
+    _agruparCambios?.cancel();
+    for (final suscripcion in _suscripciones) {
+      suscripcion.cancel();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final datos = _datos;
+    if (_fuenteConError case final nombre?) {
+      return EstadoPanelLiquidacion(
+        texto: 'No se pudieron cargar $nombre.',
+        reintentar: widget.reintentar,
+      );
+    }
+    if (datos == null) {
+      return const EstadoPanelLiquidacion(
+        texto: 'Cargando la actividad de la finca…',
+        cargando: true,
+      );
+    }
+    return widget.construir(datos);
+  }
+}
+
+class PanelProduccionFinca extends StatelessWidget {
+  const PanelProduccionFinca({super.key, required this.resumen});
+  final ResumenProduccionFinca resumen;
+
+  @override
+  Widget build(BuildContext context) {
+    final saldo = resumen.resultado;
+    final margen = resumen.margen;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _ResultadoFinca(saldo: saldo, margen: margen),
+        const SizedBox(height: 10),
+        LayoutBuilder(
+          builder: (context, espacio) {
+            final ancho =
+                espacio.maxWidth >= 640
+                    ? (espacio.maxWidth - 16) / 3
+                    : (espacio.maxWidth - 8) / 2;
+            return Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                SizedBox(
+                  width: ancho,
+                  child: _valor(
+                    'Café recolectado',
+                    '${formatoNumero(resumen.kilos)} kg',
+                    Icons.scale_outlined,
+                  ),
                 ),
-                child: Icon(icon, color: color, size: 24),
+                SizedBox(
+                  width: ancho,
+                  child: _valor(
+                    'Ingresos por ventas',
+                    formatoCOP(resumen.ingresos / 100),
+                    Icons.payments_outlined,
+                  ),
+                ),
+                SizedBox(
+                  width: ancho,
+                  child: _valor(
+                    'Costos registrados',
+                    formatoCOP(resumen.costos / 100),
+                    Icons.receipt_long_outlined,
+                  ),
+                ),
+                SizedBox(
+                  width: ancho,
+                  child: _valor(
+                    'Café vendido',
+                    '${formatoNumero(resumen.latas)} latas',
+                    Icons.shopping_basket_outlined,
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+        const SizedBox(height: 12),
+        EvolucionFinca(resumen: resumen),
+        if (resumen.kilosSinFecha > 0 || resumen.incompletos > 0) ...[
+          const SizedBox(height: 8),
+          EstadoPanelLiquidacion(
+            texto: [
+              if (resumen.kilosSinFecha > 0)
+                '${formatoNumero(resumen.kilosSinFecha)} kg sin fecha se incluyen en el total histórico y quedan fuera de la gráfica temporal.',
+              if (resumen.incompletos > 0)
+                '${formatoNumero(resumen.incompletos)} movimientos tienen datos incompletos y quedaron fuera de los cálculos.',
+            ].join(' '),
+          ),
+        ],
+        const SizedBox(height: 12),
+        MapaCostosFinca(costos: resumen.porCategoria),
+        const SizedBox(height: 12),
+        _VentasPorTipo(resumen: resumen),
+        const SizedBox(height: 12),
+        _RankingFinca(resumen: resumen),
+      ],
+    );
+  }
+
+  Widget _valor(String etiqueta, String valor, IconData icono) =>
+      PanelLiquidacion(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icono, size: 19, color: verdeLiquidacion),
+            const SizedBox(height: 5),
+            Text(
+              etiqueta,
+              style: const TextStyle(color: tenueLiquidacion, fontSize: 12),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              valor,
+              style: const TextStyle(
+                color: tintaLiquidacion,
+                fontSize: 17,
+                fontWeight: FontWeight.w800,
               ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
+            ),
+          ],
+        ),
+      );
+}
+
+class _ResultadoFinca extends StatelessWidget {
+  const _ResultadoFinca({required this.saldo, required this.margen});
+  final int saldo;
+  final double? margen;
+
+  @override
+  Widget build(BuildContext context) => TotalLiquidacion(
+    etiqueta: 'Resultado del periodo',
+    valor: formatoCOP(saldo / 100),
+    icono: saldo < 0 ? Icons.trending_down_rounded : Icons.trending_up_rounded,
+    detalle:
+        margen == null
+            ? 'Ingresos menos costos registrados'
+            : 'Ingresos menos costos registrados · Margen ${formatoNumero(margen!, decimales: 1)} %',
+  );
+}
+
+class _VentasPorTipo extends StatelessWidget {
+  const _VentasPorTipo({required this.resumen});
+  final ResumenProduccionFinca resumen;
+
+  @override
+  Widget build(BuildContext context) {
+    final tipos =
+        resumen.porTipoVenta.entries.where((e) => e.value > 0).toList()
+          ..sort((a, b) => b.value.compareTo(a.value));
+    return PanelLiquidacion(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Ventas de café',
+            style: Theme.of(context).textTheme.titleLarge?.copyWith(
+              color: tintaLiquidacion,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          const SizedBox(height: 6),
+          if (resumen.ventas == 0)
+            const Text('Aún no hay ventas en este periodo.')
+          else ...[
+            Text(
+              '${formatoNumero(resumen.ventas)} ventas'
+              '${resumen.latas > 0 ? ' · Promedio por lata ${formatoCOP(resumen.ingresos / 100 / resumen.latas)}' : ''}',
+              style: const TextStyle(color: tenueLiquidacion),
+            ),
+            for (final tipo in tipos)
+              Padding(
+                padding: const EdgeInsets.only(top: 9),
+                child: Row(
                   children: [
-                    Text(
-                      _cards[idx],
-                      style: const TextStyle(
-                        fontSize: 13,
-                        color: AppColors.text,
-                        height: 1.4,
+                    Expanded(child: Text(tipo.key)),
+                    const SizedBox(width: 10),
+                    Flexible(
+                      child: Text(
+                        formatoCOP(tipo.value / 100),
+                        textAlign: TextAlign.end,
+                        style: const TextStyle(
+                          color: verdeLiquidacion,
+                          fontWeight: FontWeight.w800,
+                        ),
                       ),
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
                     ),
-                    if (isDraggable) ...[
-                      const SizedBox(height: 8),
-                      Row(
-                        children: [
-                          Icon(
-                            Icons.swipe,
-                            size: 12,
-                            color: AppColors.textLight.withOpacity(0.5),
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            '${_cards.length} insights',
-                            style: TextStyle(
-                              fontSize: 10,
-                              color: AppColors.textLight.withOpacity(0.6),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
                   ],
                 ),
               ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _RankingFinca extends StatefulWidget {
+  const _RankingFinca({required this.resumen});
+  final ResumenProduccionFinca resumen;
+
+  @override
+  State<_RankingFinca> createState() => _RankingFincaState();
+}
+
+class _RankingFincaState extends State<_RankingFinca> {
+  bool _trabajadores = false;
+  bool _ampliado = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final filas =
+        _trabajadores ? widget.resumen.porTrabajador : widget.resumen.porLote;
+    final mayor = filas.firstOrNull?.kilos ?? 1;
+    return PanelLiquidacion(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Aportes a la producción',
+            style: Theme.of(context).textTheme.titleLarge?.copyWith(
+              color: tintaLiquidacion,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            children: [
+              ChoiceChip(
+                label: const Text('Por lote'),
+                selected: !_trabajadores,
+                onSelected:
+                    (_) => setState(() {
+                      _trabajadores = false;
+                      _ampliado = false;
+                    }),
+              ),
+              ChoiceChip(
+                label: const Text('Por trabajador'),
+                selected: _trabajadores,
+                onSelected:
+                    (_) => setState(() {
+                      _trabajadores = true;
+                      _ampliado = false;
+                    }),
+              ),
             ],
           ),
-        ),
+          if (filas.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text('Aún no hay producción para esta selección.'),
+            ),
+          for (final fila in (_ampliado ? filas : filas.take(5)))
+            Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          fila.nombre,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '${formatoNumero(fila.kilos)} kg',
+                        style: const TextStyle(
+                          color: verdeLiquidacion,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 5),
+                  LinearProgressIndicator(
+                    value: fila.kilos / mayor,
+                    color: verdeLiquidacion,
+                    backgroundColor: claroLiquidacion,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                ],
+              ),
+            ),
+          if (filas.length > 5)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: () => setState(() => _ampliado = !_ampliado),
+                child: Text(_ampliado ? 'Ver menos' : 'Ver todo el desglose'),
+              ),
+            ),
+        ],
       ),
     );
   }

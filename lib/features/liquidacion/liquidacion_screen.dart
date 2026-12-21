@@ -1,1325 +1,646 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import '../../core/theme/app_theme.dart';
 
-// ── Modelos locales (importa los tuyos si ya existen) ────────────────────────
+import '../../core/formateador_numero_colombia.dart';
+import '../../core/formatos_colombia.dart' show formatoNumero;
 
-class _Finca {
-  final String id, nombre, municipio, departamento;
-  _Finca({
-    required this.id,
-    required this.nombre,
-    required this.municipio,
-    required this.departamento,
-  });
-}
-
-class _Trabajador {
-  final String id, nombre, fincaId, fincaNombre;
-  _Trabajador({
-    required this.id,
-    required this.nombre,
-    required this.fincaId,
-    required this.fincaNombre,
-  });
-}
-
-class _Cosecha {
-  final String id, trabajadorId, loteNombre, fincaId;
-  final double kilos;
-  final DateTime fecha;
-  _Cosecha({
-    required this.id,
-    required this.trabajadorId,
-    required this.loteNombre,
-    required this.fincaId,
-    required this.kilos,
-    required this.fecha,
-  });
-}
-
-// ── Pantalla principal ────────────────────────────────────────────────────────
+import '../../fincas/finca_model.dart';
+import '../recoleccion/trabajador_model.dart';
+import '../sincronizacion/estado_operaciones.dart';
+import '../sincronizacion/operaciones_finca.dart';
+import 'deudas_trabajador.dart';
+import 'historial_liquidaciones_screen.dart';
+import 'historial_pendiente_widget.dart';
+import 'liquidacion.dart';
+import 'liquidacion_widgets.dart';
+import 'liquidaciones_service.dart';
+import 'semanas_liquidacion.dart';
 
 class LiquidacionScreen extends StatefulWidget {
-  const LiquidacionScreen({super.key});
+  const LiquidacionScreen({
+    super.key,
+    this.integrada = false,
+    this.fincaInicialId,
+    this.operaciones,
+  });
+
+  final bool integrada;
+  final String? fincaInicialId;
+  final OperacionesFinca? operaciones;
 
   @override
   State<LiquidacionScreen> createState() => _LiquidacionScreenState();
 }
 
-class _LiquidacionScreenState extends State<LiquidacionScreen>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _animCtrl;
-  late Animation<double> _fadeAnim;
-
-  final _precioCtrl = TextEditingController();
-  final _formKey = GlobalKey<FormState>();
-
-  List<_Finca> _fincas = [];
-  List<_Trabajador> _trabajadores = [];
-  List<_Cosecha> _cosechas = [];
-
-  _Finca? _fincaSel;
-  _Trabajador? _trabajadorSel;
-
-  bool _loadingFincas = true;
-  bool _loadingTrabajadores = false;
-  bool _loadingCosechas = false;
-  bool _liquidando = false;
-
-  static final _db = FirebaseFirestore.instance;
-  static String get _uid => FirebaseAuth.instance.currentUser!.uid;
-
-  // Totales calculados
-  double get _totalKilos => _cosechas.fold(0, (sum, c) => sum + c.kilos);
-
-  double get _precioPorKg =>
-      double.tryParse(_precioCtrl.text.trim().replaceAll(',', '.')) ?? 0;
-
-  double get _totalPagar => _totalKilos * _precioPorKg;
-
-  @override
-  void initState() {
-    super.initState();
-    _animCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 500),
-    );
-    _fadeAnim = CurvedAnimation(parent: _animCtrl, curve: Curves.easeIn);
-    _animCtrl.forward();
-    _cargarFincas();
-  }
+class _LiquidacionScreenState extends State<LiquidacionScreen> {
+  late final _servicio = LiquidacionesService.paraUsuarioActual();
+  late Stream<List<FincaModel>>? _fincas = _servicio?.fincas();
+  late Stream<List<TrabajadorModel>>? _trabajadores =
+      _fincaId == null ? null : _servicio?.trabajadores(_fincaId!);
+  late Stream<Map<String, List<RecoleccionLiquidacion>>>? _cosechas =
+      _fincaId == null ? null : _servicio?.cosechasPendientes(_fincaId!);
+  Stream<CuentaDeudas>? _deudas;
+  final _precio = TextEditingController();
+  final _formulario = GlobalKey<FormState>();
+  late String? _fincaId = widget.fincaInicialId;
+  String? _trabajadorId;
+  bool _ocupado = false;
 
   @override
   void dispose() {
-    _animCtrl.dispose();
-    _precioCtrl.dispose();
+    _precio.dispose();
     super.dispose();
   }
 
-  // ── Data ────────────────────────────────────────────────────────────────────
-
-  Future<void> _cargarFincas() async {
-    _db
-        .collection('usuarios')
-        .doc(_uid)
-        .collection('fincas')
-        .orderBy('nombre')
-        .snapshots()
-        .listen((snap) {
-          if (!mounted) return;
-          setState(() {
-            _fincas =
-                snap.docs
-                    .map(
-                      (d) => _Finca(
-                        id: d.id,
-                        nombre: d['nombre'] ?? '',
-                        municipio: d['municipio'] ?? '',
-                        departamento: d['departamento'] ?? '',
-                      ),
-                    )
-                    .toList();
-            _loadingFincas = false;
-          });
-        });
-  }
-
-  void _onFincaChanged(_Finca? finca) {
+  void _seleccionarFinca(String? id) {
     setState(() {
-      _fincaSel = finca;
-      _trabajadorSel = null;
-      _trabajadores = [];
-      _cosechas = [];
-      _precioCtrl.clear();
+      _fincaId = id;
+      _trabajadorId = null;
+      _precio.clear();
+      _trabajadores = id == null ? null : _servicio!.trabajadores(id);
+      _cosechas = id == null ? null : _servicio!.cosechasPendientes(id);
+      _deudas = null;
     });
-    if (finca != null) _cargarTrabajadores(finca.id);
   }
 
-  void _cargarTrabajadores(String fincaId) {
-    setState(() => _loadingTrabajadores = true);
-    _db
-        .collection('usuarios')
-        .doc(_uid)
-        .collection('trabajadores')
-        .where('fincaId', isEqualTo: fincaId)
-        .orderBy('nombre')
-        .snapshots()
-        .listen((snap) {
-          if (!mounted) return;
-          setState(() {
-            _trabajadores =
-                snap.docs
-                    .map(
-                      (d) => _Trabajador(
-                        id: d.id,
-                        nombre: d['nombre'] ?? '',
-                        fincaId: d['fincaId'] ?? '',
-                        fincaNombre: d['fincaNombre'] ?? '',
-                      ),
-                    )
-                    .toList();
-            _loadingTrabajadores = false;
-          });
-        });
-  }
-
-  void _onTrabajadorChanged(_Trabajador? t) {
+  void _seleccionarTrabajador(String? id) {
+    FocusScope.of(context).unfocus();
     setState(() {
-      _trabajadorSel = t;
-      _cosechas = [];
-      _precioCtrl.clear();
+      _trabajadorId = id;
+      _precio.clear();
+      _deudas = id == null ? null : _servicio!.deudas(id);
     });
-    if (t != null && _fincaSel != null) {
-      _cargarCosechas(t.id, _fincaSel!.id);
-    }
   }
 
-  void _cargarCosechas(String trabajadorId, String fincaId) {
-    setState(() => _loadingCosechas = true);
-    _db
-        .collection('usuarios')
-        .doc(_uid)
-        .collection('cosechas')
-        .where('trabajadorId', isEqualTo: trabajadorId)
-        .where('fincaId', isEqualTo: fincaId)
-        .snapshots()
-        .listen((snap) {
-          if (!mounted) return;
-          final lista =
-              snap.docs
-                  .map(
-                    (d) => _Cosecha(
-                      id: d.id,
-                      trabajadorId: d['trabajadorId'] ?? '',
-                      loteNombre: d['loteNombre'] ?? '',
-                      fincaId: d['fincaId'] ?? '',
-                      kilos: (d['kilos'] ?? 0).toDouble(),
-                      fecha:
-                          DateTime.tryParse(d['fecha'] ?? '') ?? DateTime.now(),
-                    ),
-                  )
-                  .toList();
-          lista.sort((a, b) => b.fecha.compareTo(a.fecha));
-          setState(() {
-            _cosechas = lista;
-            _loadingCosechas = false;
-          });
-        });
+  @override
+  Widget build(BuildContext context) {
+    final listado = StreamBuilder<List<FincaModel>>(
+      stream: _fincas,
+      builder: (context, snapshot) {
+        if (_servicio == null) {
+          return const EstadoPanelLiquidacion(
+            texto: 'Inicia sesión para liquidar trabajadores.',
+          );
+        }
+        if (snapshot.hasError &&
+            snapshot.connectionState != ConnectionState.waiting) {
+          return EstadoPanelLiquidacion(
+            texto: mensajeErrorLiquidacion(
+              snapshot.error!,
+              'cargar las fincas',
+            ),
+            reintentar: () => setState(() => _fincas = _servicio.fincas()),
+          );
+        }
+        if (snapshot.connectionState == ConnectionState.waiting ||
+            !snapshot.hasData) {
+          return const EstadoPanelLiquidacion(
+            texto: 'Cargando fincas…',
+            cargando: true,
+          );
+        }
+        final fincas = snapshot.data!;
+        if (fincas.isEmpty) {
+          return const EstadoPanelLiquidacion(
+            icono: Icons.landscape_outlined,
+            texto: 'Registra una finca para empezar a liquidar trabajadores.',
+          );
+        }
+
+        final finca = fincas.where((finca) => finca.id == _fincaId).firstOrNull;
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          children: [
+            PanelLiquidacion(
+              child: DropdownButtonHideUnderline(
+                child: InputDecorator(
+                  decoration: const InputDecoration(
+                    labelText: 'Finca',
+                    prefixIcon: Icon(Icons.landscape_outlined),
+                  ),
+                  child: DropdownButton<String>(
+                    isExpanded: true,
+                    isDense: true,
+                    value: finca?.id,
+                    hint: const Text('Selecciona una finca'),
+                    onChanged: _ocupado ? null : _seleccionarFinca,
+                    items: [
+                      for (final finca in fincas)
+                        DropdownMenuItem(
+                          value: finca.id,
+                          child: Text(
+                            nombreFincaLiquidacion(finca.nombre),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            if (_fincaId != null && finca == null) ...[
+              const SizedBox(height: 12),
+              const EstadoPanelLiquidacion(
+                texto:
+                    'La finca seleccionada ya no está disponible. Elige otra finca.',
+              ),
+            ],
+            if (finca != null) ...[
+              const SizedBox(height: 12),
+              _historialPendiente(finca),
+            ],
+          ],
+        );
+      },
+    );
+    final operaciones = widget.operaciones;
+    final contenido =
+        operaciones == null
+            ? listado
+            : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: EstadoOperaciones(
+                    operaciones: operaciones,
+                    tipo: TipoOperacionFinca.liquidacion,
+                  ),
+                ),
+                Expanded(child: listado),
+              ],
+            );
+    return widget.integrada
+        ? contenido
+        : MarcoLiquidacion(titulo: 'Liquidar trabajador', child: contenido);
   }
 
-  // ── Liquidar ────────────────────────────────────────────────────────────────
-
-  Future<void> _liquidar() async {
-    if (!_formKey.currentState!.validate()) return;
-    if (_cosechas.isEmpty) {
-      _snack('Este trabajador no tiene kilos registrados', error: true);
-      return;
-    }
-
-    // Mostrar resumen antes de confirmar
-    final confirmar = await _mostrarResumen();
-    if (confirmar != true) return;
-
-    setState(() => _liquidando = true);
-    try {
-      // Guardar registro de liquidación en Firestore
-      await _db
-          .collection('usuarios')
-          .doc(_uid)
-          .collection('liquidaciones')
-          .add({
-            'trabajadorId': _trabajadorSel!.id,
-            'trabajadorNombre': _trabajadorSel!.nombre,
-            'fincaId': _fincaSel!.id,
-            'fincaNombre': _fincaSel!.nombre,
-            'totalKilos': _totalKilos,
-            'precioPorKg': _precioPorKg,
-            'totalPagar': _totalPagar,
-            'registros': _cosechas.length,
-            'fecha': DateTime.now().toIso8601String(),
-          });
-
-      // Eliminar todos los registros de cosecha del trabajador en esta finca
-      final batch = _db.batch();
-      for (final c in _cosechas) {
-        batch.delete(
-          _db.collection('usuarios').doc(_uid).collection('cosechas').doc(c.id),
+  Widget _historialPendiente(
+    FincaModel finca,
+  ) => StreamBuilder<List<TrabajadorModel>>(
+    key: ValueKey(finca.id),
+    stream: _trabajadores,
+    builder: (context, trabajadores) {
+      if (trabajadores.hasError) {
+        return EstadoPanelLiquidacion(
+          texto: mensajeErrorLiquidacion(
+            trabajadores.error!,
+            'cargar los trabajadores',
+          ),
+          reintentar:
+              () => setState(
+                () => _trabajadores = _servicio!.trabajadores(finca.id!),
+              ),
         );
       }
-      await batch.commit();
-
-      if (mounted) {
-        _mostrarExito();
+      if (!trabajadores.hasData ||
+          trabajadores.connectionState == ConnectionState.waiting) {
+        return const EstadoPanelLiquidacion(
+          texto: 'Cargando trabajadores…',
+          cargando: true,
+        );
       }
-    } catch (e) {
-      _snack('Error al liquidar: $e', error: true);
-    } finally {
-      if (mounted) setState(() => _liquidando = false);
+      return StreamBuilder<Map<String, List<RecoleccionLiquidacion>>>(
+        stream: _cosechas,
+        builder: (context, cosechas) {
+          if (cosechas.hasError) {
+            return EstadoPanelLiquidacion(
+              texto: mensajeErrorLiquidacion(
+                cosechas.error!,
+                'cargar las recolecciones pendientes',
+              ),
+              reintentar:
+                  () => setState(
+                    () => _cosechas = _servicio!.cosechasPendientes(finca.id!),
+                  ),
+            );
+          }
+          if (!cosechas.hasData ||
+              cosechas.connectionState == ConnectionState.waiting) {
+            return const EstadoPanelLiquidacion(
+              texto: 'Buscando kilos pendientes…',
+              cargando: true,
+            );
+          }
+          final operaciones = widget.operaciones;
+          return ListenableBuilder(
+            listenable: Listenable.merge([
+              operaciones?.cola,
+              operaciones?.cosechas,
+            ]),
+            builder:
+                (context, _) => _listaTrabajadores(
+                  finca,
+                  trabajadores.data!,
+                  cosechas.data!,
+                ),
+          );
+        },
+      );
+    },
+  );
+
+  Widget _listaTrabajadores(
+    FincaModel finca,
+    List<TrabajadorModel> trabajadores,
+    Map<String, List<RecoleccionLiquidacion>> remotas,
+  ) {
+    final operaciones = widget.operaciones;
+    final registros = {
+      for (final entrada in remotas.entries)
+        entrada.key: {for (final cosecha in entrada.value) cosecha.id: cosecha},
+    };
+    final cola = operaciones?.cosechas;
+    if (cola != null) {
+      for (final cosecha in cola.pendientes) {
+        final id = cosecha.id!;
+        if (cosecha.fincaId != finca.id || cola.rechazo(id) != null) continue;
+        (registros[cosecha.trabajadorId] ??= {}).putIfAbsent(
+          id,
+          () => RecoleccionLiquidacion(
+            id: id,
+            lote: cosecha.loteNombre,
+            fecha: cosecha.fecha,
+            kilos: cosecha.kilos,
+          ),
+        );
+      }
     }
-  }
-
-  // ── Diálogo resumen ──────────────────────────────────────────────────────────
-
-  Future<bool?> _mostrarResumen() {
-    return showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder:
-          (_) => Dialog(
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(24),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // Icono
-                  Container(
-                    width: 70,
-                    height: 70,
-                    decoration: BoxDecoration(
-                      color: AppColors.primary.withOpacity(0.1),
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(
-                      Icons.receipt_long_outlined,
-                      color: AppColors.primary,
-                      size: 36,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  const Text(
-                    'Resumen de liquidación',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                      color: AppColors.text,
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-
-                  // Datos
-                  _resumenRow(
-                    Icons.person_outline,
-                    'Trabajador',
-                    _trabajadorSel!.nombre,
-                  ),
-                  _resumenRow(
-                    Icons.landscape_outlined,
-                    'Finca',
-                    _fincaSel!.nombre,
-                  ),
-                  _resumenRow(
-                    Icons.scale_outlined,
-                    'Total kilos',
-                    '${_totalKilos.toStringAsFixed(2)} kg',
-                  ),
-                  _resumenRow(
-                    Icons.attach_money_outlined,
-                    'Precio por kg',
-                    _formatCOP(_precioPorKg),
-                  ),
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 10),
-                    child: Divider(),
-                  ),
-
-                  // Total a pagar (destacado)
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFF1B5E20), Color(0xFF43A047)],
-                      ),
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Column(
-                      children: [
-                        const Text(
-                          'TOTAL A PAGAR',
-                          style: TextStyle(
-                            color: Colors.white70,
-                            fontSize: 12,
-                            letterSpacing: 1,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          _formatCOP(_totalPagar),
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 28,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                        Text(
-                          '${_cosechas.length} registros · ${_totalKilos.toStringAsFixed(2)} kg',
-                          style: const TextStyle(
-                            color: Colors.white60,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: AppColors.secondary.withOpacity(0.08),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: AppColors.secondary.withOpacity(0.3),
-                      ),
-                    ),
-                    child: const Row(
-                      children: [
-                        Icon(
-                          Icons.warning_amber_rounded,
-                          color: AppColors.secondary,
-                          size: 18,
-                        ),
-                        SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            'Al finalizar, los kilos de este trabajador se pondrán en 0.',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: AppColors.secondary,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-
-                  // Botones
-                  Column(
-                    children: [
-                      ElevatedButton.icon(
-                        onPressed: () => Navigator.pop(context, true),
-                        icon: const Icon(Icons.check_circle_outline, size: 18),
-                        label: const Text(
-                          'Confirmar y liquidar',
-                          style: TextStyle(fontSize: 14),
-                        ),
-                        style: ElevatedButton.styleFrom(
-                          minimumSize: const Size(double.infinity, 50),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      OutlinedButton(
-                        onPressed: () => Navigator.pop(context, false),
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(double.infinity, 48),
-                          side: const BorderSide(color: AppColors.border),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                        child: const Text(
-                          'Cancelar',
-                          style: TextStyle(color: AppColors.textLight),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-    );
-  }
-
-  // ── Pantalla de éxito ────────────────────────────────────────────────────────
-
-  void _mostrarExito() {
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder:
-          (_) => Dialog(
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(24),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(28),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // Checkmark animado
-                  Container(
-                    width: 80,
-                    height: 80,
-                    decoration: BoxDecoration(
-                      color: AppColors.primary.withOpacity(0.1),
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(
-                      Icons.check_circle_rounded,
-                      color: AppColors.primary,
-                      size: 50,
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  const Text(
-                    '¡Liquidación exitosa!',
-                    style: TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                      color: AppColors.text,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Text(
-                    '${_trabajadorSel?.nombre ?? ''} ha sido liquidado correctamente.',
-                    style: const TextStyle(
-                      fontSize: 13,
-                      color: AppColors.textLight,
-                    ),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 16),
-
-                  // Monto pagado
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(18),
-                    decoration: BoxDecoration(
-                      gradient: const LinearGradient(
-                        colors: [Color(0xFF1B5E20), Color(0xFF43A047)],
-                      ),
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: Column(
-                      children: [
-                        const Text(
-                          'Monto pagado',
-                          style: TextStyle(color: Colors.white70, fontSize: 12),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          _formatCOP(_totalPagar),
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 26,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                        Text(
-                          '${_totalKilos.toStringAsFixed(2)} kg · '
-                          '${_formatCOP(_precioPorKg)}/kg',
-                          style: const TextStyle(
-                            color: Colors.white60,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-
-                  // Botón finalizar
-                  ElevatedButton.icon(
-                    onPressed: () {
-                      Navigator.pop(context); // cierra diálogo
-                      // Resetear selecciones
-                      setState(() {
-                        _fincaSel = null;
-                        _trabajadorSel = null;
-                        _trabajadores = [];
-                        _cosechas = [];
-                        _precioCtrl.clear();
-                      });
-                    },
-                    icon: const Icon(Icons.home_outlined, size: 20),
-                    label: const Text(
-                      'Finalizar',
-                      style: TextStyle(fontSize: 15),
-                    ),
-                    style: ElevatedButton.styleFrom(
-                      minimumSize: const Size(double.infinity, 52),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-    );
-  }
-
-  // ── Build ────────────────────────────────────────────────────────────────────
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFFF2F4F3),
-      appBar: AppBar(
-        backgroundColor: Colors.white,
-        elevation: 0,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_rounded, color: AppColors.text),
-          onPressed: () => Navigator.of(context).pop(),
-        ),
-        title: const Text(
-          'Liquidación',
-          style: TextStyle(
-            color: AppColors.text,
-            fontWeight: FontWeight.bold,
-            fontSize: 18,
-          ),
-        ),
-        centerTitle: true,
-      ),
-      body: FadeTransition(
-        opacity: _fadeAnim,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(20, 20, 20, 40),
-          child: Form(
-            key: _formKey,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // ── Header ────────────────────────────────────────────
-                _buildHeader(),
-                const SizedBox(height: 24),
-
-                // ── Paso 1: Seleccionar finca ──────────────────────────
-                _stepLabel(
-                  '1',
-                  'Selecciona la finca',
-                  Icons.landscape_outlined,
-                ),
-                const SizedBox(height: 12),
-                _buildCard(
-                  children: [
-                    _loadingFincas
-                        ? const _LoadingRow(texto: 'Cargando fincas...')
-                        : _fincas.isEmpty
-                        ? const _EmptyRow(texto: 'No tienes fincas registradas')
-                        : _buildDropdownFinca(),
-                  ],
-                ),
-                const SizedBox(height: 20),
-
-                // ── Paso 2: Seleccionar trabajador ─────────────────────
-                _stepLabel(
-                  '2',
-                  'Selecciona el trabajador',
-                  Icons.people_outline,
-                ),
-                const SizedBox(height: 12),
-                _buildCard(
-                  children: [
-                    _fincaSel == null
-                        ? const _EmptyRow(texto: 'Primero selecciona una finca')
-                        : _loadingTrabajadores
-                        ? const _LoadingRow(texto: 'Cargando trabajadores...')
-                        : _trabajadores.isEmpty
-                        ? const _EmptyRow(
-                          texto: 'No hay trabajadores en esta finca',
-                        )
-                        : _buildDropdownTrabajador(),
-                  ],
-                ),
-                const SizedBox(height: 20),
-
-                // ── Paso 3: Kilos recolectados ──────────────────────────
-                if (_trabajadorSel != null) ...[
-                  _stepLabel('3', 'Kilos recolectados', Icons.scale_outlined),
-                  const SizedBox(height: 12),
-                  _buildCard(
-                    children: [
-                      _loadingCosechas
-                          ? const _LoadingRow(texto: 'Cargando registros...')
-                          : _cosechas.isEmpty
-                          ? const _EmptyRow(
-                            texto: 'Este trabajador no tiene kilos registrados',
-                          )
-                          : _buildResumenKilos(),
-                    ],
-                  ),
-                  const SizedBox(height: 20),
-                ],
-
-                // ── Paso 4: Precio por kg ───────────────────────────────
-                if (_trabajadorSel != null && _cosechas.isNotEmpty) ...[
-                  _stepLabel(
-                    '4',
-                    'Precio por kilogramo',
-                    Icons.attach_money_outlined,
-                  ),
-                  const SizedBox(height: 12),
-                  _buildCard(
-                    children: [
-                      TextFormField(
-                        controller: _precioCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                        ),
-                        inputFormatters: [
-                          FilteringTextInputFormatter.allow(
-                            RegExp(r'^\d+\.?\d{0,2}'),
-                          ),
-                          LengthLimitingTextInputFormatter(10),
-                        ],
-                        onChanged: (_) => setState(() {}),
-                        style: const TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.text,
-                        ),
-                        textAlign: TextAlign.center,
-                        decoration: InputDecoration(
-                          labelText: 'Precio por kg de café',
-                          hintText: '0',
-                          prefixText: '\$ ',
-                          prefixStyle: const TextStyle(
-                            color: AppColors.primary,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 18,
-                          ),
-                          suffixText: 'COP',
-                          suffixStyle: const TextStyle(
-                            color: AppColors.textLight,
-                            fontSize: 13,
-                          ),
-                          prefixIcon: const Icon(
-                            Icons.attach_money_outlined,
-                            color: AppColors.primary,
-                          ),
-                          filled: true,
-                          fillColor: const Color(0xFFF7F9F8),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(12),
-                            borderSide: const BorderSide(
-                              color: AppColors.border,
-                            ),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(12),
-                            borderSide: const BorderSide(
-                              color: AppColors.border,
-                            ),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(12),
-                            borderSide: const BorderSide(
-                              color: AppColors.primary,
-                              width: 2,
-                            ),
-                          ),
-                          errorBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(12),
-                            borderSide: const BorderSide(
-                              color: AppColors.error,
-                            ),
-                          ),
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 18,
-                          ),
-                        ),
-                        validator: (v) {
-                          if (v == null || v.trim().isEmpty) {
-                            return 'Ingresa el precio por kg';
-                          }
-                          final val = double.tryParse(v.trim());
-                          if (val == null || val <= 0) {
-                            return 'Ingresa un precio válido mayor a 0';
-                          }
-                          return null;
-                        },
-                      ),
-
-                      // Preview del total en tiempo real
-                      if (_precioPorKg > 0) ...[
-                        const SizedBox(height: 16),
-                        _buildPreviewTotal(),
-                      ],
-                    ],
-                  ),
-                  const SizedBox(height: 32),
-
-                  // ── Botón liquidar ─────────────────────────────────
-                  _liquidando
-                      ? const Center(
-                        child: CircularProgressIndicator(
-                          color: AppColors.primary,
-                        ),
-                      )
-                      : ElevatedButton.icon(
-                        onPressed: _liquidar,
-                        icon: const Icon(Icons.receipt_long_outlined, size: 22),
-                        label: const Text(
-                          'Liquidar trabajador',
-                          style: TextStyle(fontSize: 16),
-                        ),
-                        style: ElevatedButton.styleFrom(
-                          minimumSize: const Size(double.infinity, 56),
-                          backgroundColor: const Color(0xFF1565C0),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                        ),
-                      ),
-                ],
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  // ── Widgets internos ─────────────────────────────────────────────────────────
-
-  Widget _buildHeader() {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          colors: [Color(0xFF0D47A1), Color(0xFF1565C0)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(20),
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xFF1565C0).withOpacity(0.35),
-            blurRadius: 14,
-            offset: const Offset(0, 5),
-          ),
-        ],
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 60,
-            height: 60,
-            decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.15),
-              shape: BoxShape.circle,
-            ),
-            child: const Icon(
-              Icons.receipt_long_outlined,
-              color: Colors.white,
-              size: 32,
-            ),
-          ),
-          const SizedBox(width: 16),
-          const Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Liquidación de Trabajadores',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 17,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                SizedBox(height: 4),
-                Text(
-                  'Selecciona la finca y el trabajador para calcular el pago por los kilos recolectados',
-                  style: TextStyle(color: Colors.white70, fontSize: 11),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDropdownFinca() {
-    return DropdownButtonFormField<_Finca>(
-      value: _fincaSel,
-      isExpanded: true,
-      decoration: _dropDeco('Finca', Icons.landscape_outlined),
-      hint: const Text(
-        'Selecciona una finca',
-        style: TextStyle(fontSize: 14, color: AppColors.textLight),
-      ),
-      items:
-          _fincas
-              .map(
-                (f) => DropdownMenuItem(
-                  value: f,
-                  child: Text(
-                    '${f.nombre} · ${f.municipio}',
-                    style: const TextStyle(fontSize: 14, color: AppColors.text),
-                    overflow: TextOverflow.ellipsis,
-                    maxLines: 1,
-                  ),
-                ),
-              )
-              .toList(),
-      onChanged: _onFincaChanged,
-      menuMaxHeight: 300,
-      icon: const Icon(
-        Icons.keyboard_arrow_down_rounded,
-        color: AppColors.primary,
-      ),
-    );
-  }
-
-  Widget _buildDropdownTrabajador() {
-    return DropdownButtonFormField<_Trabajador>(
-      value: _trabajadorSel,
-      isExpanded: true,
-      decoration: _dropDeco('Trabajador', Icons.person_outline),
-      hint: const Text(
-        'Selecciona un trabajador',
-        style: TextStyle(fontSize: 14, color: AppColors.textLight),
-      ),
-      items:
-          _trabajadores
-              .map(
-                (t) => DropdownMenuItem(
-                  value: t,
-                  child: Row(
-                    children: [
-                      CircleAvatar(
-                        radius: 14,
-                        backgroundColor: AppColors.primary.withOpacity(0.12),
-                        child: Text(
-                          t.nombre[0].toUpperCase(),
-                          style: const TextStyle(
-                            color: AppColors.primary,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 12,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Text(
-                        t.nombre,
-                        style: const TextStyle(
-                          fontSize: 14,
-                          color: AppColors.text,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              )
-              .toList(),
-      onChanged: _onTrabajadorChanged,
-      menuMaxHeight: 300,
-      icon: const Icon(
-        Icons.keyboard_arrow_down_rounded,
-        color: AppColors.primary,
-      ),
-    );
-  }
-
-  Widget _buildResumenKilos() {
-    return Column(
-      children: [
-        // Total kilos grande
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            color: AppColors.primary.withOpacity(0.06),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: AppColors.primary.withOpacity(0.2)),
-          ),
-          child: Row(
-            children: [
-              const Icon(
-                Icons.scale_outlined,
-                color: AppColors.primary,
-                size: 30,
-              ),
-              const SizedBox(width: 14),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'Total kilos recolectados',
-                    style: TextStyle(fontSize: 11, color: AppColors.textLight),
-                  ),
-                  Text(
-                    '${_totalKilos.toStringAsFixed(2)} kg',
-                    style: const TextStyle(
-                      fontSize: 26,
-                      fontWeight: FontWeight.w800,
-                      color: AppColors.primary,
-                    ),
-                  ),
-                ],
-              ),
-              const Spacer(),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 5,
-                ),
-                decoration: BoxDecoration(
-                  color: AppColors.primary.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Text(
-                  '${_cosechas.length} reg.',
-                  style: const TextStyle(
-                    color: AppColors.primary,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-
-        // Lista de registros resumida
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 200),
-          child: ListView.builder(
-            shrinkWrap: true,
-            itemCount: _cosechas.length,
-            itemBuilder: (_, i) {
-              final c = _cosechas[i];
-              final fecha = c.fecha;
-              final fechaStr = '${fecha.day}/${fecha.month}/${fecha.year}';
-              return Container(
-                margin: const EdgeInsets.only(bottom: 6),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF7F9F8),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(
-                      Icons.grass_outlined,
-                      color: AppColors.primary,
-                      size: 16,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        c.loteNombre,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          color: AppColors.text,
-                        ),
-                      ),
-                    ),
-                    Text(
-                      fechaStr,
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: AppColors.textLight,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      '${c.kilos.toStringAsFixed(1)} kg',
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.bold,
-                        color: AppColors.primary,
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            },
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildPreviewTotal() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          colors: [Color(0xFF0D47A1), Color(0xFF1565C0)],
-        ),
-        borderRadius: BorderRadius.circular(14),
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xFF1565C0).withOpacity(0.3),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text(
-                'Kilos',
-                style: TextStyle(color: Colors.white70, fontSize: 12),
-              ),
-              Text(
-                '${_totalKilos.toStringAsFixed(2)} kg',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text(
-                'Precio/kg',
-                style: TextStyle(color: Colors.white70, fontSize: 12),
-              ),
-              Text(
-                _formatCOP(_precioPorKg),
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ],
-          ),
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 8),
-            child: Divider(color: Colors.white24),
-          ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              const Text(
-                'TOTAL A PAGAR',
-                style: TextStyle(
-                  color: Colors.white70,
-                  fontSize: 12,
-                  letterSpacing: 0.5,
-                ),
-              ),
-              Text(
-                _formatCOP(_totalPagar),
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 20,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  // ── Helpers ──────────────────────────────────────────────────────────────────
-
-  Widget _stepLabel(String num, String title, IconData icon) {
-    return Row(
-      children: [
-        Container(
-          width: 28,
-          height: 28,
-          decoration: const BoxDecoration(
-            color: Color(0xFF1565C0),
-            shape: BoxShape.circle,
-          ),
-          child: Center(
-            child: Text(
-              num,
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-                fontSize: 13,
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(width: 10),
-        Icon(icon, color: const Color(0xFF1565C0), size: 18),
-        const SizedBox(width: 8),
-        Text(
-          title,
-          style: const TextStyle(
-            fontSize: 15,
-            fontWeight: FontWeight.bold,
-            color: AppColors.text,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildCard({required List<Widget> children}) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(18),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.05),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: children,
-      ),
-    );
-  }
-
-  InputDecoration _dropDeco(String label, IconData icon) {
-    return InputDecoration(
-      labelText: label,
-      prefixIcon: Icon(icon, color: AppColors.primary, size: 22),
-      filled: true,
-      fillColor: const Color(0xFFF7F9F8),
-      border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
-        borderSide: const BorderSide(color: AppColors.border),
-      ),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
-        borderSide: const BorderSide(color: AppColors.border),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(12),
-        borderSide: const BorderSide(color: AppColors.primary, width: 2),
-      ),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-    );
-  }
-
-  Widget _resumenRow(IconData icon, String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 5),
-      child: Row(
-        children: [
-          Icon(icon, size: 18, color: AppColors.primary),
-          const SizedBox(width: 10),
-          Text(
-            label,
-            style: const TextStyle(fontSize: 13, color: AppColors.textLight),
-          ),
-          const Spacer(),
-          Text(
-            value,
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-              color: AppColors.text,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  String _formatCOP(double v) {
-    final str = v.toStringAsFixed(0);
-    final buffer = StringBuffer('\$');
-    int count = 0;
-    for (int i = str.length - 1; i >= 0; i--) {
-      if (count > 0 && count % 3 == 0) buffer.write('.');
-      buffer.write(str[i]);
-      count++;
-    }
-    return buffer.toString().split('').reversed.join('');
-  }
-
-  void _snack(String msg, {bool error = false}) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Row(
+    final pendientes = resumirKilosPendientes(trabajadores, {
+      for (final entrada in registros.entries)
+        entrada.key: entrada.value.values.toList()..sort(ordenarRecolecciones),
+    });
+    final elegido =
+        pendientes
+            .where((fila) => fila.trabajador.id == _trabajadorId)
+            .firstOrNull;
+    if (elegido != null) {
+      final reservada =
+          operaciones?.cola.pendientes.whereType<LiquidacionPendiente>().any(
+            (registro) => registro.liquidacion.trabajadorId == _trabajadorId,
+          ) ??
+          false;
+      if (reservada) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(
-              error ? Icons.error_outline : Icons.check_circle,
-              color: Colors.white,
-              size: 20,
+            TextButton(
+              onPressed: () => _seleccionarTrabajador(null),
+              child: const Text('Volver al historial por trabajador'),
             ),
-            const SizedBox(width: 8),
-            Expanded(child: Text(msg)),
+            const EstadoPanelLiquidacion(
+              texto:
+                  'Este trabajador ya tiene una liquidación pendiente. Puedes consultar su estado arriba.',
+            ),
+          ],
+        );
+      }
+      return _seccionRecolecciones(finca, elegido);
+    }
+    final hayRegistrosInvalidos = remotas.values.any(
+      (filas) => filas.any((registro) => !registro.liquidable),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        HistorialPendienteTrabajadores(
+          trabajadores: pendientes,
+          alSeleccionar:
+              _ocupado
+                  ? null
+                  : (fila) => _seleccionarTrabajador(fila.trabajador.id),
+        ),
+        if (hayRegistrosInvalidos) ...[
+          const SizedBox(height: 10),
+          const EstadoPanelLiquidacion(
+            icono: Icons.warning_amber_rounded,
+            texto:
+                'Algunas recolecciones pendientes tienen un peso inválido. Revísalas en Recolección.',
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _seccionRecolecciones(
+    FincaModel finca,
+    KilosPendientesTrabajador elegido,
+  ) {
+    final trabajador = elegido.trabajador;
+    final validas =
+        elegido.registros.where((cosecha) => cosecha.liquidable).toList();
+    final excedentes = math.max(
+      0,
+      validas.length - LiquidacionesService.maxRecolecciones,
+    );
+    final seleccion = validas.sublist(excedentes);
+    final kilosPago = seleccion.fold(
+      0.0,
+      (suma, cosecha) => suma + cosecha.kilos!,
+    );
+    final semanas = agruparSemanasLiquidacion(validas);
+    return Column(
+      key: ValueKey(trabajador.id),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: _ocupado ? null : () => _seleccionarTrabajador(null),
+            icon: const Icon(Icons.arrow_back_rounded),
+            label: const Text('Volver al historial por trabajador'),
+          ),
+        ),
+        TotalLiquidacion(
+          etiqueta: nombreTrabajador(trabajador.nombre),
+          valor: formatoKilos(elegido.kilos),
+          detalle: '${formatoNumero(validas.length)} recolecciones pendientes',
+          icono: Icons.scale_outlined,
+        ),
+        const SizedBox(height: 16),
+        Text(
+          'Recolecciones pendientes',
+          style: Theme.of(context).textTheme.titleLarge?.copyWith(
+            color: tintaLiquidacion,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
+        const SizedBox(height: 8),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 395),
+          child: ListView.separated(
+            primary: false,
+            shrinkWrap: true,
+            itemCount: semanas.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 10),
+            itemBuilder: (_, indice) => TablaSemanaLiquidacion(semanas[indice]),
+          ),
+        ),
+        if (elegido.registros.length > validas.length) ...[
+          const SizedBox(height: 10),
+          EstadoPanelLiquidacion(
+            icono: Icons.warning_amber_rounded,
+            texto:
+                '${formatoNumero(elegido.registros.length - validas.length)} registros tienen un peso inválido. Revísalos en Recolección.',
+          ),
+        ],
+        if (excedentes > 0) ...[
+          const SizedBox(height: 10),
+          EstadoPanelLiquidacion(
+            texto:
+                'Este pago incluye ${formatoNumero(seleccion.length)} registros por ${formatoKilos(kilosPago)}. Los otros ${formatoNumero(excedentes)} siguen pendientes.',
+          ),
+        ],
+        const SizedBox(height: 12),
+        StreamBuilder<CuentaDeudas>(
+          stream: _deudas,
+          builder: (context, estado) {
+            if (estado.hasError) {
+              return EstadoPanelLiquidacion(
+                texto: mensajeErrorLiquidacion(
+                  estado.error!,
+                  'consultar las deudas',
+                ),
+                reintentar:
+                    () => setState(
+                      () => _deudas = _servicio!.deudas(trabajador.id!),
+                    ),
+              );
+            }
+            if (!estado.hasData) {
+              return const EstadoPanelLiquidacion(
+                texto: 'Consultando deudas…',
+                cargando: true,
+              );
+            }
+            return _pago(finca, trabajador, seleccion, kilosPago, estado.data!);
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _pago(
+    FincaModel finca,
+    TrabajadorModel trabajador,
+    List<RecoleccionLiquidacion> seleccion,
+    double kilos,
+    CuentaDeudas cuenta,
+  ) {
+    final precio = leerPrecioPorKilo(_precio.text);
+    final total = precio == null ? null : calcularPago(kilos, precio);
+    final plan =
+        total != null && montoLiquidacionValido(total)
+            ? cuenta.calcular((total * 100).round())
+            : null;
+
+    return PanelLiquidacion(
+      child: Form(
+        key: _formulario,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Pago de la recolección',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _precio,
+              enabled: !_ocupado,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              inputFormatters: const [
+                FormateadorNumeroColombia(maxEnteros: 10),
+              ],
+              onChanged: (_) => setState(() {}),
+              decoration: const InputDecoration(
+                labelText: 'Precio por kilo (COP)',
+                prefixIcon: Icon(Icons.payments_outlined),
+                hintText: 'Ej. 850 o 850,50',
+              ),
+              validator: (valor) {
+                final precio = leerPrecioPorKilo(valor ?? '');
+                if (precio == null) {
+                  return 'Ingresa un precio mayor a cero con hasta dos decimales.';
+                }
+                final monto = calcularPago(kilos, precio);
+                return montoLiquidacionValido(monto)
+                    ? null
+                    : 'Revisa el precio y los kilos. El total debe ser positivo y válido.';
+              },
+            ),
+            const SizedBox(height: 12),
+            if (plan != null)
+              DesglosePagoLiquidacion(
+                bruto: plan.bruto / 100,
+                descontado: plan.descontado / 100,
+                saldo: plan.cuenta.saldo / 100,
+                descuentos: plan.descuentos,
+              )
+            else if (cuenta.saldo > 0)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Text(
+                  'Saldo de deudas ${formatoCOP(cuenta.saldo / 100)}',
+                ),
+              ),
+            TotalLiquidacion(
+              etiqueta: 'Total neto a pagar',
+              valor: plan == null ? '—' : formatoCOP(plan.neto / 100),
+              icono: Icons.payments_outlined,
+            ),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed:
+                  _ocupado
+                      ? null
+                      : () => _confirmar(
+                        finca,
+                        trabajador,
+                        seleccion,
+                        kilos,
+                        cuenta,
+                      ),
+              style: FilledButton.styleFrom(
+                backgroundColor: verdeLiquidacion,
+                minimumSize: const Size.fromHeight(48),
+              ),
+              icon:
+                  _ocupado
+                      ? const SizedBox.square(
+                        dimension: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                      : const Icon(Icons.receipt_long_outlined),
+              label: Text(_ocupado ? 'Procesando…' : 'Revisar liquidación'),
+            ),
           ],
         ),
-        backgroundColor: error ? AppColors.secondary : AppColors.primary,
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       ),
     );
   }
-}
 
-// ── Widgets auxiliares ────────────────────────────────────────────────────────
-
-class _LoadingRow extends StatelessWidget {
-  final String texto;
-  const _LoadingRow({required this.texto});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 14),
-      child: Row(
-        children: [
-          const SizedBox(
-            width: 18,
-            height: 18,
-            child: CircularProgressIndicator(
-              strokeWidth: 2,
-              color: AppColors.primary,
+  Future<void> _confirmar(
+    FincaModel finca,
+    TrabajadorModel trabajador,
+    List<RecoleccionLiquidacion> recolecciones,
+    double kilos,
+    CuentaDeudas cuenta,
+  ) async {
+    if (_ocupado || !_formulario.currentState!.validate()) return;
+    FocusScope.of(context).unfocus();
+    final precio = leerPrecioPorKilo(_precio.text)!;
+    final plan = cuenta.calcular((calcularPago(kilos, precio) * 100).round());
+    final registro = Liquidacion(
+      trabajadorId: trabajador.id!,
+      trabajador: trabajador.nombre,
+      fincaId: finca.id!,
+      finca: finca.nombre,
+      fecha: DateTime.now().toUtc(),
+      kilos: kilos,
+      precio: precio,
+      total: plan.neto / 100,
+      bruto: plan.bruto / 100,
+      descontado: plan.descontado / 100,
+      saldoDeuda: plan.cuenta.saldo / 100,
+      descuentos: plan.descuentos,
+      registros: recolecciones.length,
+      recolecciones: List.unmodifiable(recolecciones),
+    );
+    setState(() => _ocupado = true);
+    try {
+      final confirmado = await showDialog<bool>(
+        context: context,
+        builder:
+            (context) => AlertDialog(
+              title: const Text('Confirmar liquidación'),
+              scrollable: true,
+              content: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TotalLiquidacion(
+                    etiqueta: 'Total neto a pagar',
+                    valor: formatoCOP(registro.total),
+                    icono: Icons.payments_outlined,
+                  ),
+                  const SizedBox(height: 8),
+                  DesglosePagoLiquidacion(
+                    bruto: registro.totalBruto,
+                    descontado: registro.descontado,
+                    saldo: registro.saldoDeuda,
+                    descuentos: registro.descuentos,
+                  ),
+                  DatosLiquidacion(registro),
+                  Text(
+                    widget.operaciones == null
+                        ? 'Las recolecciones incluidas pasarán al historial de liquidaciones.'
+                        : 'La liquidación se guardará en el teléfono. Espera la confirmación antes de pagar o emitir el comprobante.',
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: const Text('Cancelar'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: verdeLiquidacion,
+                  ),
+                  child: Text(
+                    widget.operaciones == null
+                        ? 'Confirmar y liquidar'
+                        : 'Guardar liquidación',
+                  ),
+                ),
+              ],
+            ),
+      );
+      if (confirmado != true || !mounted) return;
+      if (widget.operaciones case final operaciones?) {
+        await operaciones.guardarLiquidacion(registro, cuenta.revision, {
+          for (final cosecha in recolecciones)
+            if (cosecha.registradaEn == null) cosecha.id,
+        });
+        if (!mounted) return;
+        _seleccionarTrabajador(null);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Liquidación guardada en el teléfono. Te avisaremos cuando se confirme.',
             ),
           ),
-          const SizedBox(width: 12),
-          Text(texto, style: const TextStyle(color: AppColors.textLight)),
-        ],
-      ),
-    );
-  }
-}
-
-class _EmptyRow extends StatelessWidget {
-  final String texto;
-  const _EmptyRow({required this.texto});
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 14),
-      child: Row(
-        children: [
-          const Icon(Icons.info_outline, color: AppColors.textLight, size: 18),
-          const SizedBox(width: 10),
-          Text(
-            texto,
-            style: const TextStyle(color: AppColors.textLight, fontSize: 13),
+        );
+        return;
+      }
+      final guardado = await _servicio!.guardar(
+        registro,
+        revisionDeudas: cuenta.revision,
+      );
+      if (!mounted) return;
+      _seleccionarTrabajador(null);
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => DetalleLiquidacionScreen(registro: guardado),
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              mensajeErrorLiquidacion(error, 'guardar la liquidación'),
+            ),
           ),
-        ],
-      ),
-    );
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _ocupado = false);
+    }
   }
 }

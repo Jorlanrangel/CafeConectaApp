@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../core/formatos_colombia.dart';
 import '../../core/theme/app_theme.dart';
 import 'colombia_data.dart';
 import 'finca_model.dart';
@@ -9,7 +10,9 @@ import 'mis_lotes_screen.dart';
 import 'registrar_lote_screen.dart';
 
 class FincasScreen extends StatelessWidget {
-  const FincasScreen({super.key});
+  const FincasScreen({super.key, this.fincas});
+
+  final Stream<List<FincaModel>>? fincas;
 
   @override
   Widget build(BuildContext context) {
@@ -42,7 +45,7 @@ class FincasScreen extends StatelessWidget {
         ],
       ),
       body: StreamBuilder<List<FincaModel>>(
-        stream: FincaService.obtenerFincas(),
+        stream: fincas ?? FincaService.obtenerFincas(),
         builder: (context, snap) {
           if (snap.connectionState == ConnectionState.waiting) {
             return const Center(
@@ -56,10 +59,37 @@ class FincasScreen extends StatelessWidget {
           if (fincas.isEmpty) {
             return _buildEmpty(context);
           }
-          return ListView.builder(
-            padding: const EdgeInsets.all(16),
-            itemCount: fincas.length,
-            itemBuilder: (context, i) => _FincaCard(finca: fincas[i]),
+          return Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1120),
+              child: LayoutBuilder(
+                builder: (context, limites) {
+                  final texto = MediaQuery.textScalerOf(context).scale(13);
+                  final doble = limites.maxWidth >= 820 && texto <= 20;
+                  return ListView.builder(
+                    padding: const EdgeInsets.all(16),
+                    itemCount: doble ? (fincas.length + 1) ~/ 2 : fincas.length,
+                    itemBuilder: (context, i) {
+                      if (!doble) return _FincaCard(finca: fincas[i]);
+                      final primera = i * 2;
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(child: _FincaCard(finca: fincas[primera])),
+                          const SizedBox(width: 16),
+                          Expanded(
+                            child:
+                                primera + 1 < fincas.length
+                                    ? _FincaCard(finca: fincas[primera + 1])
+                                    : const SizedBox.shrink(),
+                          ),
+                        ],
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
           );
         },
       ),
@@ -68,7 +98,7 @@ class FincasScreen extends StatelessWidget {
 
   Widget _buildEmpty(BuildContext context) {
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(32),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -289,13 +319,13 @@ class _FincaCard extends StatelessWidget {
                 _InfoChip(
                   icon: Icons.terrain_outlined,
                   label: 'Altura',
-                  value: '${finca.altura.toInt()} msnm',
+                  value: '${formatoNumero(finca.altura.toInt())} msnm',
                 ),
                 const SizedBox(width: 10),
                 _InfoChip(
                   icon: Icons.square_foot_outlined,
                   label: 'Área',
-                  value: '${finca.hectareas} ha',
+                  value: '${formatoNumero(finca.hectareas)} ha',
                 ),
               ],
             ),
@@ -343,12 +373,15 @@ class _FincaCard extends StatelessWidget {
                             size: 18,
                           ),
                           SizedBox(width: 6),
-                          Text(
-                            'Registrar lote',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
+                          Flexible(
+                            child: Text(
+                              'Registrar lote',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              textAlign: TextAlign.center,
                             ),
                           ),
                         ],
@@ -388,12 +421,15 @@ class _FincaCard extends StatelessWidget {
                             size: 18,
                           ),
                           SizedBox(width: 6),
-                          Text(
-                            'Ver lotes',
-                            style: TextStyle(
-                              color: AppColors.primary,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
+                          Flexible(
+                            child: Text(
+                              'Ver lotes',
+                              style: TextStyle(
+                                color: AppColors.primary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              textAlign: TextAlign.center,
                             ),
                           ),
                         ],
@@ -436,12 +472,14 @@ class _InfoChip extends StatelessWidget {
               children: [
                 Icon(icon, size: 13, color: AppColors.primary),
                 const SizedBox(width: 4),
-                Text(
-                  label,
-                  style: const TextStyle(
-                    fontSize: 9,
-                    color: AppColors.textLight,
-                    fontWeight: FontWeight.w500,
+                Flexible(
+                  child: Text(
+                    label,
+                    style: const TextStyle(
+                      fontSize: 9,
+                      color: AppColors.textLight,
+                      fontWeight: FontWeight.w500,
+                    ),
                   ),
                 ),
               ],

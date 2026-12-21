@@ -18,6 +18,18 @@ class FincaService {
     await _col().add(finca.toMap());
   }
 
+  static Future<void> reiniciarContadorRecoleccion(String fincaId) async {
+    final finca = _col().doc(fincaId);
+    await _db.runTransaction<void>((transaccion) async {
+      if (!(await transaccion.get(finca)).exists) {
+        throw StateError('La finca ya no está disponible.');
+      }
+      transaccion.update(finca, {
+        'reinicioRecoleccion': FieldValue.serverTimestamp(),
+      });
+    });
+  }
+
   // Obtener todas las fincas del usuario en tiempo real
   static Stream<List<FincaModel>> obtenerFincas() {
     return _col()

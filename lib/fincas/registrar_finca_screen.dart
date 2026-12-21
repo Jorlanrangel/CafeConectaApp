@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../core/formateador_numero_colombia.dart';
+import '../../core/formatos_colombia.dart';
 import '../../core/theme/app_theme.dart';
 import 'colombia_data.dart';
 import 'finca_model.dart';
@@ -62,8 +64,8 @@ class _RegistrarFincaScreenState extends State<RegistrarFincaScreen>
         departamento: _departamento!,
         municipio: _municipio!,
         vereda: _veredaCtrl.text.trim(),
-        altura: double.parse(_alturaCtrl.text.trim()),
-        hectareas: double.parse(_hectareasCtrl.text.trim()),
+        altura: leerNumeroColombia(_alturaCtrl.text, decimales: 0)!,
+        hectareas: leerNumeroColombia(_hectareasCtrl.text)!,
         creadaEn: DateTime.now(),
       );
       await FincaService.guardarFinca(finca);
@@ -281,23 +283,20 @@ class _RegistrarFincaScreenState extends State<RegistrarFincaScreen>
                     _buildField(
                       controller: _alturaCtrl,
                       label: 'Altura sobre el nivel del mar',
-                      hint: 'Ej: 1650',
+                      hint: 'Ej: 1.650',
                       icon: Icons.terrain_outlined,
                       suffix: 'msnm',
                       keyboardType:
                           const TextInputType.numberWithOptions(decimal: false),
-                      inputFormatters: [
-                        FilteringTextInputFormatter.digitsOnly,
-                        LengthLimitingTextInputFormatter(5),
-                      ],
+                      inputFormatters: const [FormateadorNumeroColombia(decimales: 0, maxEnteros: 5)],
                       validator: (v) {
                         if (v == null || v.trim().isEmpty) {
                           return 'Ingresa la altura';
                         }
-                        final val = int.tryParse(v.trim());
+                        final val = leerNumeroColombia(v, decimales: 0);
                         if (val == null) return 'Ingresa un número válido';
                         if (val < 500 || val > 4000) {
-                          return 'La altura debe estar entre 500 y 4000 msnm';
+                          return 'La altura debe estar entre 500 y 4.000 msnm';
                         }
                         return null;
                       },
@@ -308,21 +307,17 @@ class _RegistrarFincaScreenState extends State<RegistrarFincaScreen>
                     _buildField(
                       controller: _hectareasCtrl,
                       label: 'Hectáreas de la finca',
-                      hint: 'Ej: 3.5',
+                      hint: 'Ej: 3,5',
                       icon: Icons.square_foot_outlined,
                       suffix: 'ha',
                       keyboardType: const TextInputType.numberWithOptions(
                           decimal: true),
-                      inputFormatters: [
-                        FilteringTextInputFormatter.allow(
-                            RegExp(r'^\d+\.?\d{0,2}')),
-                        LengthLimitingTextInputFormatter(8),
-                      ],
+                      inputFormatters: const [FormateadorNumeroColombia(maxEnteros: 5)],
                       validator: (v) {
                         if (v == null || v.trim().isEmpty) {
                           return 'Ingresa las hectáreas';
                         }
-                        final val = double.tryParse(v.trim());
+                        final val = leerNumeroColombia(v);
                         if (val == null) return 'Ingresa un número válido';
                         if (val <= 0) return 'Las hectáreas deben ser mayores a 0';
                         if (val > 10000) return 'Valor demasiado grande';

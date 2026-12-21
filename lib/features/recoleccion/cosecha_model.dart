@@ -1,3 +1,5 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
+
 class CosechaModel {
   final String? id;
   final String fincaId;
@@ -7,9 +9,10 @@ class CosechaModel {
   final String trabajadorId;
   final String trabajadorNombre;
   final double kilos;
-  final DateTime fecha;
+  final DateTime? fecha;
+  final DateTime? registradaEn;
 
-  CosechaModel({
+  const CosechaModel({
     this.id,
     required this.fincaId,
     required this.fincaNombre,
@@ -19,18 +22,20 @@ class CosechaModel {
     required this.trabajadorNombre,
     required this.kilos,
     required this.fecha,
+    this.registradaEn,
   });
 
   Map<String, dynamic> toMap() => {
-        'fincaId': fincaId,
-        'fincaNombre': fincaNombre,
-        'loteId': loteId,
-        'loteNombre': loteNombre,
-        'trabajadorId': trabajadorId,
-        'trabajadorNombre': trabajadorNombre,
-        'kilos': kilos,
-        'fecha': fecha.toIso8601String(),
-      };
+    'fincaId': fincaId,
+    'fincaNombre': fincaNombre,
+    'loteId': loteId,
+    'loteNombre': loteNombre,
+    'trabajadorId': trabajadorId,
+    'trabajadorNombre': trabajadorNombre,
+    'kilos': kilos,
+    'fecha': fecha?.toIso8601String(),
+    if (registradaEn != null) 'registradaEn': Timestamp.fromDate(registradaEn!),
+  };
 
   factory CosechaModel.fromMap(Map<String, dynamic> map, String id) =>
       CosechaModel(
@@ -41,7 +46,20 @@ class CosechaModel {
         loteNombre: map['loteNombre'] ?? '',
         trabajadorId: map['trabajadorId'] ?? '',
         trabajadorNombre: map['trabajadorNombre'] ?? '',
-        kilos: (map['kilos'] ?? 0).toDouble(),
-        fecha: DateTime.tryParse(map['fecha'] ?? '') ?? DateTime.now(),
+        kilos: switch (map['kilos']) {
+          num kilos => kilos.toDouble(),
+          String kilos =>
+            double.tryParse(kilos.trim().replaceAll(',', '.')) ?? 0,
+          _ => 0,
+        },
+        fecha: switch (map['fecha']) {
+          String fecha => DateTime.tryParse(fecha),
+          Timestamp fecha => fecha.toDate(),
+          _ => null,
+        },
+        registradaEn: switch (map['registradaEn']) {
+          Timestamp marca => marca.toDate().toUtc(),
+          _ => null,
+        },
       );
 }
