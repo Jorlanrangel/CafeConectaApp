@@ -26,7 +26,11 @@ class RecoleccionScreen extends StatefulWidget {
 class _RecoleccionScreenState extends State<RecoleccionScreen> {
   final _kilos = TextEditingController();
   final _buscar = TextEditingController();
-  final _formulario = GlobalKey<FormState>();
+  final _campoFinca = GlobalKey();
+  final _campoLote = GlobalKey();
+  final _campoTrabajador = GlobalKey();
+  final _campoKilos = GlobalKey();
+  GlobalKey? _campoConError;
   final _altasPorMostrar = <String, TrabajadorModel>{};
 
   StreamSubscription<List<FincaModel>>? _fincasSub;
@@ -104,6 +108,7 @@ class _RecoleccionScreenState extends State<RecoleccionScreen> {
       _fincaId = id;
       _loteId = null;
       _trabajadorId = null;
+      if (_campoConError != _campoKilos) _campoConError = null;
       _lotes = [];
       _trabajadores = [];
       _altasPorMostrar.clear();
@@ -252,20 +257,31 @@ class _RecoleccionScreenState extends State<RecoleccionScreen> {
   }
 
   Future<void> _registrarCosecha(FincaModel? finca, LoteModel? lote) async {
-    if (_ocupado ||
-        !_formulario.currentState!.validate() ||
-        finca == null ||
-        lote == null) {
+    if (_ocupado) return;
+    if (finca == null || _cargandoFincas || _errorFincas) {
+      _mostrarErrorEn(_campoFinca);
+      return;
+    }
+    if (lote == null || _cargandoLotes || _errorLotes) {
+      _mostrarErrorEn(_campoLote);
       return;
     }
     final trabajador =
         _trabajadores.where((item) => item.id == _trabajadorId).firstOrNull;
-    if (trabajador == null) {
-      _mensaje('Selecciona un trabajador para registrar la cosecha.');
+    if (trabajador == null || trabajador.id == null) {
+      _mostrarErrorEn(_campoTrabajador);
+      return;
+    }
+    final kilos = leerNumeroColombia(_kilos.text);
+    if (_errorPeso(_kilos.text, kilos) != null || kilos == null) {
+      _mostrarErrorEn(_campoKilos);
       return;
     }
     FocusScope.of(context).unfocus();
-    setState(() => _guardandoCosecha = true);
+    setState(() {
+      _campoConError = null;
+      _guardandoCosecha = true;
+    });
     try {
       await widget.datos.guardarCosecha(
         CosechaModel(
@@ -275,7 +291,7 @@ class _RecoleccionScreenState extends State<RecoleccionScreen> {
           loteNombre: lote.nombre,
           trabajadorId: trabajador.id!,
           trabajadorNombre: trabajador.nombre,
-          kilos: leerNumeroColombia(_kilos.text)!,
+          kilos: kilos,
           fecha: DateTime.now(),
         ),
       );
@@ -299,6 +315,41 @@ class _RecoleccionScreenState extends State<RecoleccionScreen> {
     } finally {
       if (mounted) setState(() => _guardandoCosecha = false);
     }
+  }
+
+  static String? _errorPeso(String texto, double? peso) {
+    if (texto.trim().isEmpty) return 'Ingresa los kilos recolectados.';
+    if (peso == null || !peso.isFinite) {
+      return 'Ingresa un peso válido en kilos.';
+    }
+    if (peso <= 0) return 'El peso debe ser mayor a 0 kg.';
+    if (peso > 999) return 'El peso máximo por registro es de 999 kg.';
+    return null;
+  }
+
+  void _mostrarErrorEn(GlobalKey campo) {
+    FocusScope.of(context).unfocus();
+    setState(() => _campoConError = campo);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _campoConError != campo) return;
+      final destino = campo.currentContext;
+      if (destino == null) return;
+      unawaited(
+        Scrollable.ensureVisible(
+          destino,
+          alignment: 0.08,
+          duration:
+              MediaQuery.of(context).disableAnimations
+                  ? Duration.zero
+                  : const Duration(milliseconds: 260),
+          curve: Curves.easeOut,
+        ),
+      );
+    });
+  }
+
+  void _limpiarErrorEn(GlobalKey campo) {
+    if (_campoConError == campo) _campoConError = null;
   }
 
   void _mensaje(String texto) => ScaffoldMessenger.of(
@@ -340,96 +391,92 @@ class _RecoleccionScreenState extends State<RecoleccionScreen> {
             child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 28),
               keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-              child: Form(
-                key: _formulario,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    PanelRecoleccion(
-                      color: recoleccionVerde,
-                      child: Row(
-                        children: [
-                          const CircleAvatar(
-                            radius: 24,
-                            foregroundColor: recoleccionVerde,
-                            backgroundColor: recoleccionHoja,
-                            child: Icon(Icons.shopping_basket_outlined),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Text(
-                              'Registrar cosecha',
-                              style: Theme.of(
-                                context,
-                              ).textTheme.titleLarge?.copyWith(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w800,
-                              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  PanelRecoleccion(
+                    color: recoleccionVerde,
+                    child: Row(
+                      children: [
+                        const CircleAvatar(
+                          radius: 24,
+                          foregroundColor: recoleccionVerde,
+                          backgroundColor: recoleccionHoja,
+                          child: Icon(Icons.shopping_basket_outlined),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            'Registrar cosecha',
+                            style: Theme.of(
+                              context,
+                            ).textTheme.titleLarge?.copyWith(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w800,
                             ),
                           ),
-                        ],
-                      ),
-                    ),
-                    if (widget.datos.cola case final cola?)
-                      CosechasPendientesPanel(cola: cola),
-                    const SizedBox(height: 12),
-                    _ubicacion(finca, lote),
-                    const SizedBox(height: 12),
-                    _panelTrabajadores(finca),
-                    const SizedBox(height: 12),
-                    PanelRecoleccion(
-                      child: TextFormField(
-                        controller: _kilos,
-                        enabled: !_ocupado,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
                         ),
-                        inputFormatters: const [
-                          FormateadorNumeroColombia(maxEnteros: 8),
-                        ],
-                        decoration: const InputDecoration(
-                          labelText: 'Kilos recolectados',
-                          prefixIcon: Icon(Icons.scale_outlined),
-                          suffixText: 'kg',
-                        ),
-                        validator: (texto) {
-                          final peso = leerNumeroColombia(texto ?? '');
-                          if (peso == null || peso <= 0 || peso > 999) {
-                            return 'Ingresa un peso mayor a 0 y de hasta 999 kg.';
-                          }
-                          return null;
-                        },
-                      ),
+                      ],
                     ),
-                    const SizedBox(height: 12),
-                    FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: recoleccionVerde,
-                        minimumSize: const Size(0, 50),
+                  ),
+                  if (widget.datos.cola case final cola?)
+                    CosechasPendientesPanel(cola: cola),
+                  const SizedBox(height: 12),
+                  _ubicacion(finca, lote),
+                  const SizedBox(height: 12),
+                  _panelTrabajadores(finca),
+                  const SizedBox(height: 12),
+                  PanelRecoleccion(
+                    key: _campoKilos,
+                    child: TextFormField(
+                      controller: _kilos,
+                      enabled: !_ocupado,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
                       ),
-                      onPressed:
-                          _ocupado ||
-                                  _errorFincas ||
-                                  _errorLotes ||
-                                  finca == null ||
-                                  _lotes.isEmpty
-                              ? null
-                              : () => _registrarCosecha(finca, lote),
-                      icon:
-                          _guardandoCosecha
-                              ? const SizedBox.square(
-                                dimension: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                              : const Icon(Icons.check_rounded),
-                      label: Text(
-                        _guardandoCosecha ? 'Registrando…' : 'Guardar cosecha',
+                      inputFormatters: const [
+                        FormateadorNumeroColombia(maxEnteros: 8),
+                      ],
+                      decoration: InputDecoration(
+                        labelText: 'Kilos recolectados',
+                        prefixIcon: const Icon(Icons.scale_outlined),
+                        suffixText: 'kg',
+                        errorMaxLines: 3,
+                        errorText:
+                            _campoConError == _campoKilos
+                                ? _errorPeso(
+                                  _kilos.text,
+                                  leerNumeroColombia(_kilos.text),
+                                )
+                                : null,
                       ),
+                      onChanged: (_) {
+                        if (_campoConError == _campoKilos) {
+                          setState(() {});
+                        }
+                      },
                     ),
-                  ],
-                ),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: recoleccionVerde,
+                      minimumSize: const Size(0, 50),
+                    ),
+                    onPressed:
+                        _ocupado ? null : () => _registrarCosecha(finca, lote),
+                    icon:
+                        _guardandoCosecha
+                            ? const SizedBox.square(
+                              dimension: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                            : const Icon(Icons.check_rounded),
+                    label: Text(
+                      _guardandoCosecha ? 'Registrando…' : 'Guardar cosecha',
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -439,6 +486,7 @@ class _RecoleccionScreenState extends State<RecoleccionScreen> {
   }
 
   Widget _ubicacion(FincaModel? finca, LoteModel? lote) => PanelRecoleccion(
+    key: _campoFinca,
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -460,7 +508,14 @@ class _RecoleccionScreenState extends State<RecoleccionScreen> {
             key: ValueKey(('finca', finca?.id)),
             value: finca?.id,
             isExpanded: true,
-            decoration: const InputDecoration(labelText: 'Finca'),
+            decoration: InputDecoration(
+              labelText: 'Finca',
+              errorMaxLines: 3,
+              errorText:
+                  _campoConError == _campoFinca && finca == null
+                      ? 'Selecciona una finca para registrar la cosecha.'
+                      : null,
+            ),
             items: [
               for (final finca in _fincas)
                 DropdownMenuItem(
@@ -469,43 +524,59 @@ class _RecoleccionScreenState extends State<RecoleccionScreen> {
                 ),
             ],
             onChanged: _ocupado ? null : _seleccionarFinca,
-            validator: (id) => id == null ? 'Selecciona una finca' : null,
           ),
           if (finca != null) ...[
             const SizedBox(height: 10),
-            if (_cargandoLotes)
-              const EstadoRecoleccion('Cargando lotes…', cargando: true)
-            else if (_errorLotes)
-              EstadoRecoleccion(
-                'No se pudieron cargar los lotes.',
-                reintentar: () => _escucharLotes(finca.id!, _versionFinca),
-              )
-            else if (_lotes.isEmpty)
-              const EstadoRecoleccion(
-                'No hay lotes disponibles. Si ya los creaste, abre esta finca con conexión para cargarlos.',
-              )
-            else
-              DropdownButtonFormField<String>(
-                key: ValueKey(('lote', finca.id, lote?.id)),
-                value: lote?.id,
-                isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Lote'),
-                items: [
-                  for (final lote in _lotes)
-                    DropdownMenuItem(
-                      value: lote.id,
-                      child: Text(lote.nombre, overflow: TextOverflow.ellipsis),
-                    ),
-                ],
-                onChanged:
-                    _ocupado ? null : (id) => setState(() => _loteId = id),
-                validator: (id) => id == null ? 'Selecciona un lote' : null,
-              ),
+            KeyedSubtree(key: _campoLote, child: _selectorLote(finca, lote)),
           ],
         ],
       ],
     ),
   );
+
+  Widget _selectorLote(FincaModel finca, LoteModel? lote) {
+    if (_cargandoLotes) {
+      return const EstadoRecoleccion('Cargando lotes…', cargando: true);
+    }
+    if (_errorLotes) {
+      return EstadoRecoleccion(
+        'No se pudieron cargar los lotes.',
+        reintentar: () => _escucharLotes(finca.id!, _versionFinca),
+      );
+    }
+    if (_lotes.isEmpty) {
+      return const EstadoRecoleccion(
+        'No hay lotes disponibles. Si ya los creaste, abre esta finca con conexión para cargarlos.',
+      );
+    }
+    return DropdownButtonFormField<String>(
+      key: ValueKey(('lote', finca.id, lote?.id)),
+      value: lote?.id,
+      isExpanded: true,
+      decoration: InputDecoration(
+        labelText: 'Lote',
+        errorMaxLines: 3,
+        errorText:
+            _campoConError == _campoLote && lote == null
+                ? 'Selecciona un lote de esta finca.'
+                : null,
+      ),
+      items: [
+        for (final lote in _lotes)
+          DropdownMenuItem(
+            value: lote.id,
+            child: Text(lote.nombre, overflow: TextOverflow.ellipsis),
+          ),
+      ],
+      onChanged:
+          _ocupado
+              ? null
+              : (id) => setState(() {
+                _loteId = id;
+                _limpiarErrorEn(_campoLote);
+              }),
+    );
+  }
 
   Widget _panelTrabajadores(FincaModel? finca) {
     final consulta = _buscar.text.trim().toLowerCase();
@@ -526,7 +597,26 @@ class _RecoleccionScreenState extends State<RecoleccionScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const TituloRecoleccion('Trabajadores', Icons.groups_outlined),
+          Column(
+            key: _campoTrabajador,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const TituloRecoleccion('Trabajadores', Icons.groups_outlined),
+              if (_campoConError == _campoTrabajador &&
+                  _trabajadores.isNotEmpty &&
+                  _trabajadorId == null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Semantics(
+                    liveRegion: true,
+                    child: const Text(
+                      'Selecciona un trabajador para registrar la cosecha.',
+                      style: TextStyle(color: recoleccionRojo),
+                    ),
+                  ),
+                ),
+            ],
+          ),
           if (_fincas.isNotEmpty && !_errorFincas)
             Align(
               alignment: Alignment.centerLeft,
@@ -626,7 +716,10 @@ class _RecoleccionScreenState extends State<RecoleccionScreen> {
                 ? null
                 : () {
                   FocusScope.of(context).unfocus();
-                  setState(() => _trabajadorId = trabajador.id);
+                  setState(() {
+                    _trabajadorId = trabajador.id;
+                    _limpiarErrorEn(_campoTrabajador);
+                  });
                 },
         trailing: PopupMenuButton<bool>(
           tooltip: 'Opciones de $nombre',
